@@ -4,7 +4,8 @@
   "legacyFactsMatch": true,
   "legacyExpectedFacts": 39,
   "analysis": {
-    "complete": 74
+    "complete": 72,
+    "incomplete": 2
   },
   "findingsByRule": {
     "WF003": 8,

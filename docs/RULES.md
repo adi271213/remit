@@ -44,8 +44,10 @@ supplied:
 - **To the default.** A new job, or a job that used to declare permissions,
   now has no `permissions` block at job or workflow level. The default could be
   broader than before, so the finding asks for an explicit block. A new job in a
-  workflow whose jobs already ran with the default changes nothing and is quiet;
-  the first such job in a workflow, or a new workflow, is reported. `before` is
+  workflow whose jobs already ran with the default changes nothing and is quiet,
+  unless the same change removes a job that declared permissions: renaming a
+  job and dropping its block is reported. The first such job in a workflow, or a
+  new workflow, is reported. `before` is
   the old explicit grants (`none` if it granted nothing, empty for a new job);
   `after` is `repository default`. Switching from `write-all` is quiet, since
   nothing can exceed it.
@@ -145,9 +147,10 @@ with `remit scan --dirs examples/association-base examples/association-head --fo
 
 ## WF009: new third-party code in a privileged job
 
-Reported when a job starts running an action or reusable workflow from outside the
-repository (`uses: owner/repo@ref`, or `owner/repo/path@ref`) that it didn't run
-before, and the job has at least one of:
+Reported when a job starts running code from outside the repository that it
+didn't run before: an action or reusable workflow (`uses: owner/repo@ref`, or
+`owner/repo/path@ref`), a Docker action (`uses: docker://image`), the job's
+`container:` image or a `services.*.image`, and the job has at least one of:
 
 - a `write` token scope or `id-token: write` (explicit, or from `default-permissions`);
 - a secret reference, or all secrets via `secrets: inherit` / `toJSON(secrets)`;
@@ -155,8 +158,12 @@ before, and the job has at least one of:
 
 That code can use those privileges, so the finding lists them and asks for a
 review of the action and a full-SHA pin. Changing only the ref (`@v1` → `@v2`, or
-to a SHA) is quiet. `docker://` images and actions owned by `actions` or `github`
-are not reported. Third-party code reached through a local composite action or a
+to a SHA) is quiet, and so is changing only an image's tag or digest: images are
+compared by name without them (`node:20` and `node@sha256:…` are both `node`).
+Actions owned by `actions` or `github` are not reported. An image chosen by an
+expression can't be compared; in a privileged job it makes the analysis
+`incomplete` (see [Fail-closed](#wf010-pull-request-content-in-a-privileged-workflow)).
+Third-party code reached through a local composite action or a
 local reusable workflow counts too, and the finding is placed on that file's
 `uses:` line (see [Local code](#local-code)). A job that inherits unknown default
 permissions counts only its secrets and environment.
@@ -285,6 +292,11 @@ A quoted heredoc that only writes a file (`cat > notes.txt <<'EOF'`) is text,
 and its body is not read for commands, unless the script names that file again
 later, the body goes to `$GITHUB_ENV` or another variable's file, or another
 command such as `bash` reads it.
+
+WF010 is about pull request *code* reaching a privileged job. Script and
+template injection, where untrusted event text (`${{ github.event.comment.body }}`,
+a branch name, a title) is expanded into a `run:` step, is a different flaw and
+is not reported; zizmor's `template-injection` audit covers it.
 
 **Fail-closed.** In a `pull_request_target`, `workflow_run` or `issue_comment`
 job, event data that reaches a script, a step's or job's `env:`, or an action
