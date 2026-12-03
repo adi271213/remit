@@ -109,11 +109,19 @@ class Semantics(unittest.TestCase):
                     result = self.scan(head, base)
                     self.assertEqual((result["analysis"], result["findings"]), ("complete", []))
 
-    def test_existing_trigger_filter_edits_remain_outside_coverage(self):
+    def test_existing_privileged_trigger_running_on_more_activity_is_reported(self):
         base = BASE.replace("on: push", "on:\n  issue_comment:\n    types: [created]")
         result = self.scan(base.replace("[created]", "[created, edited]"), base)
+        self.assertEqual([(f["rule"], f["after"]) for f in result["findings"]],
+                         [("WF003", {"trigger": "issue_comment", "types": ["created", "edited"]})])
+        narrowed = self.scan(base, base.replace("[created]", "[created, edited]"))
+        self.assertEqual((narrowed["analysis"], narrowed["findings"]), ("complete", []))
+
+    def test_branch_and_path_filter_edits_remain_outside_coverage(self):
+        base = BASE.replace("on: push", "on:\n  pull_request_target:\n    branches: [main]")
+        result = self.scan(base.replace("[main]", "['**']"), base)
         self.assertEqual((result["analysis"], result["findings"]), ("complete", []))
-        self.assertIn("Trigger filter changes", " ".join(result["limitations"]))
+        self.assertIn("filter changes", " ".join(result["limitations"]))
 
     def test_review_trigger_finding_survives_incomplete_analysis(self):
         head = BASE.replace("on: push", "on: [push, issue_comment]").replace("echo fixture", "echo ${{ secrets[inputs.name] }}")
@@ -382,8 +390,9 @@ class SourcesAndIntegration(unittest.TestCase):
             folder = root / ".github/workflows"
             folder.mkdir(parents=True)
             (folder / "ci.yml").symlink_to(root / "external.yml")
-            with self.assertRaises(InputError):
-                directory(root)
+            snapshot = directory(root)
+            self.assertEqual(snapshot.files, {})
+            self.assertIn(WF, snapshot.errors)
 
     def test_symlinked_parent_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -392,6 +401,14 @@ class SourcesAndIntegration(unittest.TestCase):
             (root / ".github").symlink_to(root / "outside")
             with self.assertRaises(InputError):
                 directory(root)
+
+    def test_non_regular_workflow_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / WF).mkdir(parents=True)
+            snapshot = directory(root)
+            self.assertEqual(snapshot.files, {})
+            self.assertIn(WF, snapshot.errors)
 
     def test_oversized_file_is_fingerprinted_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -407,8 +424,28 @@ class SourcesAndIntegration(unittest.TestCase):
             root = Path(tmp)
             write(root, {WF: BASE})
             (root / WF).write_bytes(b"\xff")
-            with self.assertRaises(InputError):
-                directory(root)
+            snapshot = directory(root)
+            self.assertEqual(snapshot.files, {})
+            self.assertEqual(snapshot.errors, {WF: "Workflow is not valid UTF-8."})
+
+    def test_git_workflow_errors_do_not_hide_findings_from_valid_files(self):
+        for kind in ("symlink", "non-utf8"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                git = self.repo(root)
+                base = git("rev-parse", "HEAD")
+                write(root, {WF: BASE.replace("permissions: {}", "permissions: {packages: write}")})
+                broken = root / ".github/workflows/broken.yml"
+                if kind == "symlink":
+                    broken.symlink_to("ci.yml")
+                else:
+                    broken.write_bytes(b"\xff")
+                git("add", ".")
+                git("commit", "-qm", "head")
+                report = compare(git_snapshot(root, base), git_snapshot(root, "HEAD"))
+            self.assertEqual(report["analysis"], "error")
+            self.assertEqual([finding["rule"] for finding in report["findings"]], ["WF001"])
+            self.assertEqual(report["diagnostics"][0]["file"], ".github/workflows/broken.yml")
 
     def test_nested_workflows_are_out_of_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -568,7 +605,22 @@ class ThirdPartyCode(unittest.TestCase):
         with_tool = self.BASE + "      - uses: someone/tool@v1\n"
         self.assertEqual(self.wf009(with_tool.replace("@v1", "@0123456789abcdef0123456789abcdef01234567"), with_tool), [])
         self.assertEqual(self.wf009(self.BASE + "      - uses: actions/cache@v4\n      - uses: github/codeql-action/init@v3\n"
-                                    "      - uses: ./local\n      - uses: docker://alpine:3\n"), [])
+                                    "      - uses: ./local\n"), [])
+
+    def test_docker_action_is_third_party_code(self):
+        self.assertEqual(self.wf009(self.BASE + "      - uses: docker://alpine:3\n"),
+                         [(9, {"uses": "docker://alpine:3", "privileges": ["contents: write"]})])
+
+    def test_job_and_service_containers_are_third_party_code(self):
+        for declaration, line, image in (
+            ("    container: ghcr.io/other/build:v1\n", 7, "ghcr.io/other/build:v1"),
+            ("    container: {image: ghcr.io/other/build:v1}\n", 7, "ghcr.io/other/build:v1"),
+            ("    services:\n      db:\n        image: ghcr.io/other/db:v1\n", 9, "ghcr.io/other/db:v1"),
+        ):
+            with self.subTest(declaration=declaration):
+                head = self.BASE.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n" + declaration)
+                self.assertEqual(self.wf009(head),
+                                 [(line, {"uses": image, "privileges": ["contents: write"]})])
 
     def test_unprivileged_job_stays_quiet(self):
         base = self.BASE.replace("{contents: write}", "{contents: read}")

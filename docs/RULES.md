@@ -70,8 +70,13 @@ Reported when one of these event names is added to `on:`, including in a new fil
 | `discussion` | Discussion activity can start a default-branch workflow. |
 | `discussion_comment` | Discussion comments can start a default-branch workflow. |
 
-Only additions count. Removing or reordering triggers, and changes to activity
-types or branch/path filters, are not reported. `pull_request` and the review
+Additions count, and so does an existing `pull_request_target`, `workflow_run` or
+`issue_comment` trigger that now runs on more activity types (a missing `types:`
+means GitHub's defaults: `opened`, `synchronize`, `reopened` for
+`pull_request_target`; all types for the others). Replacing `types: [labeled]`
+with `[opened, synchronize]` lets any pull request start the workflow without a
+maintainer's label, and the finding says so. Narrowing the types, removing or
+reordering triggers, and branch/path filter changes are not reported. `pull_request` and the review
 events are not in the list because GitHub restricts tokens and secrets for fork
 PRs on those events. Trigger findings are independent of token permissions.
 
@@ -255,14 +260,61 @@ A pull request reference is followed to where it is used through:
 Pull request data looked up while the job runs (`gh pr view`, `gh api …/pulls`)
 counts as pull request content. For WF011 it counts as mutable, because the
 lookup happens after the approval. The finding shows where the value came from,
-for example `${{ env.SHA }} (from github.event.pull_request.head.sha)`. Values
-built in other ways, such as string manipulation in a script or files passed
-between jobs, are not traced.
+for example `${{ env.SHA }} (from github.event.pull_request.head.sha)`. Within one `run:` script, shell variables are followed line by line
+(`REF=…`, `export`, `declare`, `local`, `readonly`, `read … <<< …`), including
+values read from `$GITHUB_EVENT_PATH` with the head commit or branch named;
+a later fixed assignment clears one. The script sinks also include `git pull`
+and `git worktree add` of such a value, `git remote add NAME <pull request
+URL>` followed by a command that uses `NAME`, a `gh pr diff` or download
+written to a file that `git apply`, `git am`, `patch`, `tar` or `unzip` later
+reads, package installs from a Git URL or archive (`pip`, `npm`, `yarn`,
+`pnpm` and others) built from pull request data, and
+`downloadTarballArchive` / `downloadZipballArchive` in `actions/github-script`.
+
+Expressions are parsed, not searched for text, so every spelling of a path is
+the same path: `github.event['pull_request']['head']['sha']`, any letter case,
+and `fromJSON(toJSON(github.event)).pull_request.head.sha`. Array elements are
+one element: `github.event.workflow_run.pull_requests[0].head.sha` and
+`.head_commit.id` are the triggering run's pull request commit. A pull request
+number (`github.event.number`, `pull_request.number`, `issue.number`) counts once
+`format()` or literal text puts it in a `refs/pull/` or `pull/<number>/`
+reference. A `}}` inside a quoted string (`'a}}b'`, with `''` as an escaped quote)
+does not end an expression.
+
+A quoted heredoc that only writes a file (`cat > notes.txt <<'EOF'`) is text,
+and its body is not read for commands, unless the script names that file again
+later, the body goes to `$GITHUB_ENV` or another variable's file, or another
+command such as `bash` reads it.
+
+**Fail-closed.** In a `pull_request_target`, `workflow_run` or `issue_comment`
+job, event data that reaches a script, a step's or job's `env:`, or an action
+other than `actions/upload-artifact` and `actions/labeler`, in a form whose
+content can't be told (the event or a part of it that holds pull request
+content used whole, as in `toJSON(github.event)`; a computed index such as
+`github.event[inputs.key]`; an expression that can't be parsed), makes the
+analysis `incomplete` rather than `complete`. So does a `uses:`, `container:`
+or service `image:` chosen by an expression, and so do these, because what
+runs can't be followed:
+
+- a pull request number passed through `fromJSON()`, or through a `format()`
+  whose text can't be rendered;
+- pull request content given in a `with:` input to an action other than
+  `actions/checkout`, `actions/upload-artifact` and `actions/labeler`, since
+  what the action does with it isn't read;
+- a script that uses pull request content and also `eval`, a command whose name
+  comes from a command substitution (`$(printf git) checkout …`, or backticks),
+  or an indirect expansion (`${!name}`). A substitution that only builds an
+  argument or a value (`git commit -m "$(…)"`, `files=$(gh api …)`) does not
+  count. With an indirect expansion, any variable that holds pull request content counts.
+
+Steps unchanged from the base are not reported again. Other string manipulation
+inside a script, and files passed between jobs, are still not traced.
 
 ## WF011: mutable reference after approval (TOCTOU)
 
 Some privileged workflows wait for a maintainer first: a label
-(`types: [labeled]` or a label check in `if:`), an environment approval, or a
+(`types:` of `labeled` only, or an `if:` that requires a named label: `github.event.label.name == 'x'`
+or `contains(github.event.pull_request.labels.*.name, 'x')`), an environment approval, or a
 comment command from a checked commenter. If the
 job then checks out a pull request reference that can move — a branch name
 (`head.ref`, `github.head_ref`, `workflow_run.head_branch`), `refs/pull/N/head`, the
@@ -272,12 +324,27 @@ code that was reviewed.
 
 Anyone who can see a public repository can comment, so an `issue_comment` job
 counts as gated only when the job, or a job it lists in `needs`, checks who
-commented: an `if:` on `author_association`, `user.login` or `github.actor`, a
+commented: an `if:` that requires `author_association` to be `OWNER`, `MEMBER` or
+`COLLABORATOR`, or `github.actor`, `github.triggering_actor` or the comment's
+`user.login` to equal a named user, a
 collaborator permission lookup (`getCollaboratorPermissionLevel`,
 `…/collaborators/…/permission`), or a slash-command action with a `permission`
 or `permission-level` input. A check of the comment's text alone, such as
 `contains(github.event.comment.body, '/ok-to-test')`, is not a gate, and a pull
 request checkout there is WF010.
+
+Conditions are parsed. A check must hold on every path to `true`: in `a && b`
+either side can be the gate, in `a || b` both must be. A negated check
+(`!contains(...labels...)`, `github.actor != 'dependabot[bot]'`) lets everyone
+else through and is not a gate, so such a job gets WF010, not WF011 with
+pinning advice. `types: [labeled, opened]` also runs on open and is not a label
+gate. When a job that used to wait for approval no longer does, an existing
+pull request checkout is reported again as WF010 with `gateRemoved`. When a
+comment gate's condition starts letting someone through that it did not before,
+for example another `github.actor`, or a named user in place of an
+`author_association` check, the checkout is reported as WF010 with
+`gateChanged` (`before` and `after` list who each condition lets through).
+Narrowing who is let through stays quiet.
 
 WF011 replaces WF010 for these cases. Checking out the immutable
 `github.event.pull_request.head.sha` (or `workflow_run.head_sha`) is not TOCTOU

@@ -77,6 +77,8 @@ def main(argv=None) -> int:
                 head = git_snapshot(args.repo, args.head)
             result = compare(base, head, defaults, repository=args.repository_name)
     except (InputError, OSError, RecursionError) as exc:
+        # Per-workflow read failures stay on their snapshots so valid files are still compared.
+        # This handler is only for failures that prevent a snapshot or comparison altogether.
         # Do not echo filesystem errors, source text, credentials, or git stderr.
         reason = str(exc) if isinstance(exc, InputError) else "Could not read comparison inputs."
         if isinstance(exc, RecursionError):

@@ -14,8 +14,32 @@ from remit import flows  # noqa: E402
 from remit.scan import compare  # noqa: E402
 from remit.sources import Snapshot, merge_base  # noqa: E402
 
+
+
+def reference_expressions(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each ${{ ... }}, read one character at a time: a }} inside a quoted
+    string ('a}}b', '' escaping a quote) does not close an expression, and an expression that is
+    never closed ends the search."""
+    spans, start = [], 0
+    while (start := text.find("${{", start)) != -1:
+        i, quoted = start + 3, False
+        while i < len(text):
+            if text[i] == "'":
+                if quoted and text[i:i + 2] == "''":
+                    i += 2
+                    continue
+                quoted = not quoted
+            elif not quoted and text[i:i + 2] == "}}":
+                break
+            i += 1
+        else:
+            return spans
+        spans.append((start, i + 2))
+        start = i + 2
+    return spans
+
+
 # The patterns the linear scanners replaced; they define the expected results.
-EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 FILE_WRITE = re.compile(r"""([A-Za-z_][\w-]*)=(.*?)["']?\s*>>\s*["']?\$\{?(GITHUB_OUTPUT|GITHUB_ENV)\}?""")
 PR_API = re.compile(r"\bgh\s+pr\s+view\b|\bgh\s+api\b[^\n]*\bpulls\b|api\.github\.com/repos/[^\s'\"]*/pulls",
                     re.IGNORECASE)
@@ -30,8 +54,10 @@ class LinearScanners(unittest.TestCase):
         for _ in range(20000):
             text = "".join(rng.choice(ATOMS) for _ in range(rng.randint(0, 25)))
             with self.subTest(text=text):
-                self.assertEqual(flows.expressions(text), EXPRESSION.findall(text))
-                self.assertEqual(flows.without_expressions(text), EXPRESSION.sub("", text))
+                spans = reference_expressions(text)
+                self.assertEqual(flows.expressions(text), [text[a + 3:b - 2] for a, b in spans])
+                kept = [text[b:a] for (_, b), (a, _) in zip([(0, 0)] + spans, spans + [(len(text), 0)])]
+                self.assertEqual(flows.without_expressions(text), "".join(kept))
                 self.assertEqual(flows.pull_request_lookup(text), bool(PR_API.search(text)))
                 for line in text.splitlines():
                     self.assertEqual(flows.file_writes(line), FILE_WRITE.findall(line))
