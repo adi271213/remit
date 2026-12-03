@@ -15,7 +15,9 @@ import yaml
 
 from .checkouts import Checkout
 from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
-from .shell import dynamic_code, git_subcommands, shell_assignments, without_data_heredocs, without_new_branch_names
+from .artifacts import stays_data
+from .shell import (dynamic_code, git_subcommands, shell_assignments, without_comments, without_data_heredocs,
+                    without_new_branch_names)
 from .sources import Snapshot, safe_relative
 
 # Triggers whose runs hold the base repository's secrets and write token while
@@ -102,6 +104,8 @@ PERMISSION_LOOKUP = re.compile(r"getCollaboratorPermissionLevel|collaborators/[^
 PERMISSION_INPUTS = {"permission", "permission-level"}
 # Artifacts uploaded by the run that triggered a workflow_run, downloaded by run ID.
 RUN_DOWNLOAD = re.compile(r"\bgh\s+run\s+download\b", re.IGNORECASE)
+# A script that looks up a run's artifacts through the REST API and downloads one.
+ARTIFACT_API = re.compile(r"/actions/runs/[^\s/]+/artifacts|/actions/artifacts/|archive_download_url", re.IGNORECASE)
 JS_ARTIFACT_DOWNLOAD = re.compile(r"\bdownloadArtifact\s*\(", re.IGNORECASE)
 
 
@@ -136,6 +140,9 @@ class Fetch:
     # A later step in the same steps list that can execute what was brought in: a script or
     # a local action, as "a script (line 40)". None when no such step was seen.
     runner: str | None = field(default=None, compare=False)
+    # Every later step that could be that runner, in order, with its if: condition, so a step
+    # whose condition rules out the job's trigger is not cited.
+    runners: tuple = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -599,7 +606,7 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
             return "script", "github.rest.repos." + archive.group(0).rstrip("( "), mutable
     run = step.get("run")
     if isinstance(run, str):
-        lines = logical_lines(without_data_heredocs(run))
+        lines = logical_lines(without_comments(without_data_heredocs(run)))
         subcommands = [git_subcommands(line) for line in lines]  # read once, used by both checks
         fetching = next((line for line, found in zip(lines, subcommands) if script_fetch(line, found)), None)
         if fetching is not None:
@@ -614,12 +621,16 @@ def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
     remotes it adds and the files it downloads to, line by line."""
     local = ctx.copy()
     remotes, files = {}, {}  # remote name -> Taint; file name -> Taint
+    whole = "\n".join(lines)
+    artifact_api = bool(ARTIFACT_API.search(whole)) and ("workflow_run" in whole or "workflow_run" in step_env)
     for line, found in zip(lines, subcommands):
         for name, value in shell_assignments(line):
             effect = (taint_of(line, local, shell=True) or UNRESOLVED) if value is None \
                 else _effect(value, local, shell=True)
             local.set_variable(name, effect)
         if RUN_DOWNLOAD.search(line) and ("workflow_run" in line or "workflow_run" in step_env):
+            return "artifact", " ".join(line.split()), False
+        if artifact_api and DOWNLOAD.search(line):
             return "artifact", " ".join(line.split()), False
         names = {name for name, _ in found}
         taint = None
@@ -703,17 +714,25 @@ def _with_defaults(inputs: dict, options: dict, declared, ctx: Context) -> dict:
 
 def _runner(steps, nodes) -> str | None:
     """The first step that can execute workspace files: a script or a local action."""
+    runners = _runners(steps, nodes)
+    return runners[0][0] if runners else None
+
+
+def _runners(steps, nodes) -> tuple:
+    """Every step that can execute workspace files, in order, as (description, if: condition)."""
+    found = []
     for step, node in zip(steps, nodes):
         if not isinstance(step, dict):
             continue
         uses = step.get("uses") if isinstance(step.get("uses"), str) else ""
+        condition = step.get("if") if isinstance(step.get("if"), (str, bool)) else None
         if "run" in step:
             line = _key(node, "run")[0]
-            return "a script" + (f" (line {line})" if line else "")
-        if uses.startswith(LOCAL_PREFIXES):
+            found.append(("a script" + (f" (line {line})" if line else ""), condition))
+        elif uses.startswith(LOCAL_PREFIXES):
             line = _key(node, "uses")[0]
-            return f"local action {uses}" + (f" (line {line})" if line else "")
-    return None
+            found.append((f"local action {uses}" + (f" (line {line})" if line else ""), condition))
+    return tuple(found)
 
 
 def _major(uses: str) -> int | None:
@@ -863,6 +882,12 @@ def _record_writes(step: dict, ctx: Context, later: Context):
                 ctx.outputs[(step_id.casefold(), name.casefold())] = taint
 
 
+def _text_env(env) -> dict:
+    """An env: mapping's literal values, by name."""
+    return {name: value for name, value in env.items() if isinstance(name, str) and isinstance(value, str)} \
+        if isinstance(env, dict) else {}
+
+
 def _ordered_jobs(jobs: dict) -> list:
     """Job names with each job after the jobs it needs (cycles and unknowns at the end)."""
     def needs(job):
@@ -893,6 +918,7 @@ class LocalCode:
         self.texts = {}
         self.issues = []    # reasons a local reference could not be followed
         self.touched = set()
+        self._env = {}      # the literal env: values the job being walked sees
 
     def text(self, path: str) -> str | None:
         if path in self.snapshot.files:
@@ -936,6 +962,7 @@ class LocalCode:
         base = Context(inputs=dict(inputs or {}))
         _apply_env(base, document.get("env"), base.copy())
         job_outputs, results = {}, {}
+        outer_env = self._env  # a reusable workflow is walked inside its caller's job
         for name in _ordered_jobs(jobs):
             job = jobs[name]
             if not isinstance(job, dict):
@@ -947,12 +974,14 @@ class LocalCode:
                     for output, taint in job_outputs.get(needed.casefold(), {}).items():
                         ctx.needs[(needed.casefold(), output)] = taint
             _apply_env(ctx, job.get("env"), ctx.copy())
+            self._env = {**_text_env(document.get("env")), **_text_env(job.get("env"))}
             known = len(self.issues)
             codes, fetches = self.job(file, job, _key(jobs_node, name)[1], depth, seen, ctx, name=name)
             outputs = job.get("outputs") if isinstance(job.get("outputs"), dict) else {}
             job_outputs[name.casefold()] = {output.casefold(): taint for output, value in outputs.items()
                                             if isinstance(output, str) and (taint := taint_of(value, ctx))}
             results[name] = (codes, fetches, self.issues[known:])
+        self._env = outer_env
         return results
 
     def job(self, file: str, job: dict, node=None, depth: int = 0, seen: frozenset = frozenset(),
@@ -1023,12 +1052,17 @@ class LocalCode:
             if found and job_steps and found[0] == "checkout" and documents_only(step) \
                     and all(inert(later) for later in steps[index + 1:]):
                 found = None
+            # An artifact saved apart from the job's code and only read as data.
+            if found and job_steps and found[0] in ("artifact", "script") \
+                    and stays_data(steps, index, found[0], found[1], self._env):
+                found = None
             if found:
                 line = _key(node, "uses")[0] or _key(node, "run")[0]
-                runner = _runner(steps[index + 1:], nodes[index + 1:])
+                runners = _runners(steps[index + 1:], nodes[index + 1:])
                 if found[0] == "script" and _runs_more(step.get("run")):
-                    runner = "the same script" + (f" (line {line})" if line else "")
-                fetches.append(Fetch(found[0], found[1], found[2], file, line, runner))
+                    runners = (("the same script" + (f" (line {line})" if line else ""), None),)
+                fetches.append(Fetch(found[0], found[1], found[2], file, line, runners[0][0] if runners else None,
+                                     runners))
             if isinstance(step.get("uses"), str):
                 uses_line = _key(node, "uses")[0]
                 cache = cache_use(step)

@@ -1,5 +1,46 @@
 # Changelog
 
+## Version 1.4.1 — 2026-12-03
+
+Fewer WF010/WF011 false positives, with no finding lost. On a blind sweep of 50
+active public repositories, audit findings fell from 65 to 32 and confirmed
+false positives from 40 to 7. Every exploitable finding and every hardening
+finding is still reported. The 74-PR replay is unchanged.
+
+- **Artifacts are followed to where they land.** A downloaded artifact
+  (`actions/download-artifact`, `dawidd6/action-download-artifact`,
+  `downloadArtifact` in `github-script`, `gh run download`, or `curl` of an
+  artifact URL) is quiet only when it lands apart from the job's code
+  (`$RUNNER_TEMP`, `/tmp`, or a new subdirectory of a workspace with no
+  checkout over it) and no later step runs it. These still fire:
+  - downloads into the workspace (no `path:`, `.`, or the checkout);
+  - extraction or copying out of the artifact;
+  - executing, sourcing or piping its files into a shell, or using it as a
+    local action;
+  - writing values from it to `$GITHUB_ENV`, `$GITHUB_PATH` or step outputs
+    that a later step uses;
+  - running build tools over the workspace afterwards.
+- **More trusted gates are parsed.** `contains(fromJSON('[…]'), …)` is
+  evaluated, so a list of only `push`/`workflow_dispatch` events rules out pull
+  requests. These same-repository checks now rule out fork pull requests:
+  - `head_repository.full_name == github.repository`;
+  - `head.repo.id == repository.id`;
+  - `pull_requests[0].head.repo.id`;
+  - `fork == false`.
+
+  `pull_request.merged == true` trusts only an immutable ref (`head.sha`,
+  `merge_commit_sha`). A branch checkout still fires, since the fork can still
+  push to it. `github.actor` and the pull request author's login are not gates.
+- **Shell comments are ignored.** A commented-out `# gh run download` is no
+  longer a download, and evidence no longer quotes comments.
+- **Runner citations respect `if:`.** A step whose condition rules out every
+  trigger the job runs on (`github.event_name != 'pull_request_target'`) is no
+  longer cited as running the content.
+- **Not changed: a `workflow_run` is not trusted from its triggering workflow's
+  triggers.** GitHub matches triggering workflows by name, and a fork pull
+  request runs its own copy of the workflow files. Gate on
+  `github.event.workflow_run.event` or the head repository instead.
+
 ## Version 1.4 — 2026-12-03
 
 Expressions are parsed instead of matched as text, scripts are followed through
