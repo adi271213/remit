@@ -1,5 +1,75 @@
 # Changelog
 
+## Version 1.4 — 2026-12-03
+
+Expressions are parsed instead of matched as text, scripts are followed through
+their own variables, and a privileged job whose pull request data can't be
+followed is reported as `incomplete` instead of `complete`. Each change has
+regression tests with controls, including an adversarial suite.
+
+**Findings**
+
+- **Containers count as third-party code (WF009).** A job's `container:`
+  image, `services.*.image` and `uses: docker://` actions are reported like
+  actions from other repositories. Changing only a tag or digest is quiet.
+- **WF003 reports wider activity types.** An existing `pull_request_target`,
+  `workflow_run` or `issue_comment` trigger that runs on more `types:` is
+  reported, and the finding says when a label gate was dropped.
+- **WF002 catches renames that drop permissions.** Renaming a job that declared
+  permissions into one that uses the default is reported, even when other jobs
+  in the workflow already used the default.
+- **Gates are parsed.** A label, `OWNER`/`MEMBER`/`COLLABORATOR` association or
+  named user must be required on every path to true; negated checks and
+  `types: [labeled, opened]` are not gates. A removed gate re-reports the
+  checkout as WF010 with `gateRemoved`, and a comment gate that starts accepting
+  someone new with `gateChanged`. Jobs that aren't gated no longer get advice to
+  pin to `head.sha`.
+
+**Pull request content (WF010/WF011)**
+
+- **Expressions in any spelling.** `github.event['pull_request']['head']['sha']`,
+  any letter case, `fromJSON(toJSON(...))`, array indexes and `format()` read as
+  the same path. `workflow_run.pull_requests[*].head.*`, `head_commit.id` and
+  pull refs built from pull request numbers are sources. A `}}` inside a quoted
+  string no longer ends an expression.
+- **Scripts are followed through their variables.** `VAR=`, `export`,
+  `declare`, `local` and `read` carry taint line by line, and a later fixed
+  assignment clears it.
+- **New script sinks.** `git pull`, `git worktree`, `git remote add` followed by
+  a command using that remote, a downloaded patch applied with `git apply`,
+  `git am`, `patch`, `tar` or `unzip`, package installs from Git URLs, and
+  `downloadTarballArchive`/`downloadZipballArchive` in `actions/github-script`.
+- **Quoted heredocs that only write an unused file are text.**
+  `cat > notes.txt <<'EOF'` no longer reports its body; a file that is later
+  used, `$GITHUB_ENV`, or a body fed to a shell still counts.
+
+**Fail-closed analysis**
+
+In a privileged job, new or changed configuration makes the analysis
+`incomplete` when pull request data reaches code in a way that can't be
+followed: event data used whole, through a computed index or in an expression
+that can't be parsed; a pull request number through `fromJSON()` or a `format()`
+that can't be resolved; pull request content in an input to an action other than
+`actions/checkout`, `actions/upload-artifact` and `actions/labeler`; a script
+that uses it with `eval`, a command named by a command substitution or
+`${!name}`; and a `uses:`, `container:` or service image chosen by an
+expression. On the 74-PR replay this marks 2 PRs `incomplete`; findings are
+unchanged.
+
+**Template and inputs**
+
+- **The template compares from the merge base again.** It now runs only for
+  `.github/**` and `**/action.y*ml` changes and fetches at depth 1, which made
+  `git merge-base` fail and the Action compare with the base branch tip, so
+  changes merged there showed up reversed. It now deepens both sides by SHA (25,
+  then 100, then 500 commits) until the merge base is found, and warns if it
+  isn't. Update copied templates.
+- **One unreadable workflow file no longer stops the scan.** It is reported as
+  an error for that file, and the other files are still compared.
+
+**Out of scope, now stated:** script and template injection in `run:` steps.
+Use zizmor's `template-injection` audit.
+
 ## Version 1.3 — 2026-11-11
 
 A follow-up review of 1.2 found gaps in three of its fixes, a slow pattern and a

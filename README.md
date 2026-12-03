@@ -22,15 +22,20 @@ introduced it, so reviewers can't miss them.
 - **Flags common pwn-request patterns.** Privileged workflows that start checking out, fetching or downloading pull request content, including the time-of-check to time-of-use trap after a label or comment approval.
 - **Right on the diff.** Findings appear as annotations in the PR's *Files changed* tab.
 - **Safe on untrusted PRs.** The PR is read as data and never executed; the analysis makes no network calls.
-- **Nothing to install.** A SHA-pinned Action with its YAML parser bundled (each file checked against a hash manifest); no secrets, `contents: read` only.
+- **Nothing to install.** A SHA-pinned Action with its YAML parser bundled; no secrets, `contents: read` only.
 
 > **Remit helps reviewers; it doesn't replace them.** It points at privilege
 > changes so a person can judge them, and findings never fail its check. It can't see
 > code outside workflow files (a script a privileged job runs), code inside other
-> repositories' actions, or your repository's default token permissions, and a
-> pull request can edit the workflow that runs it. Pair it with a `CODEOWNERS`
-> rule so that changes under `.github/` need approval from someone who knows your
-> CI ([setup](https://github.com/adi271213/remit/blob/main/SETUP.md#install)).
+> repositories' actions, or your repository's default token permissions. Script
+> and template injection inside `run:` steps, such as
+> `run: echo ${{ github.event.comment.body }}`, is out of scope: use
+> [zizmor](https://github.com/zizmorcore/zizmor) for it. A pull request can edit
+> the workflow that runs Remit, so pair it with a `CODEOWNERS` rule so that
+> changes under `.github/` need approval from someone who knows your CI
+> ([setup](https://github.com/adi271213/remit/blob/main/SETUP.md#install)). For
+> enforcement a PR can't edit, run Remit from a central repository as a workflow
+> required by a GitHub repository ruleset.
 
 ## What it catches
 
@@ -73,7 +78,7 @@ JSON and SARIF reports carry the same data for tooling and GitHub code scanning.
 ## Quick start
 
 1. Copy [`examples/github-action-template.yml`](https://github.com/adi271213/remit/blob/main/examples/github-action-template.yml)
-   (58 lines) to `.github/workflows/remit.yml`.
+   to `.github/workflows/remit.yml`.
 2. Merge it.
 3. Open a pull request that touches a workflow and look at *Files changed*.
 
@@ -104,7 +109,7 @@ covers inputs, outputs, code scanning and troubleshooting.
 | WF005 | A job's runner changes to a self-hosted, custom-label, runner-group or unresolvable selection |
 | WF007 | A job's deployment environment is added, removed or changed |
 | WF008 | A matrix job pairs a runner with a different environment while the overall runner and environment sets stay the same |
-| WF009 | Third-party code (an action or reusable workflow) newly runs in a job with write scopes, OIDC, secrets or an environment |
+| WF009 | Third-party code newly runs in a job with write scopes, OIDC, secrets or an environment: an action or reusable workflow from another repository, a Docker action (`uses: docker://`), or a job's `container:` or `services.*.image` |
 | WF010 | A `pull_request_target`, `workflow_run` or `issue_comment` job newly checks out, fetches or downloads pull request content (the "pwn request"), or keeps doing so after its approval gate is removed or its comment gate starts accepting someone new |
 | WF011 | An approval-gated privileged job checks out a pull request reference that can change after approval: time-of-check to time-of-use |
 | WF012 | A job with write scopes, OIDC, secrets or an environment, or in a release workflow, newly restores files from the Actions cache, including caching an action turns on by default in a newer version |
@@ -118,25 +123,15 @@ when no workflow file changed.
 
 ## Remit and zizmor
 
-[zizmor](https://github.com/zizmorcore/zizmor) audits what your workflows *are*
-for risky patterns. Remit reports what a pull request *changed*, including
-increases that never become a zizmor alert because the end state isn't "bad"
-by a state rule: a job gaining `id-token: write`, a new secret reference, a
-changed environment, or a new action receiving write access.
-
-On [74 historical public PRs](https://github.com/adi271213/remit/blob/main/benchmarks/README.md),
-Remit reports 66 findings. zizmor 1.32 (pedantic, offline) crashed on one of
-those PRs; for 41 of the other 64 findings (64%), it reported no new finding of
-a related audit in the same workflow and job, including all 8 new secret
-references. The PRs were selected and labelled
-by this project and the matching is approximate, so read this as an indication,
-not a benchmark. Run zizmor for what is dangerous, and Remit for what got wider.
-
-A [field comparison](https://github.com/adi271213/remit/blob/main/benchmarks/README.md#field-comparison-446-commits-in-30-repositories)
-on 446 recent workflow commits in 30 popular repositories, picked by a rule,
-points the same way: when it was measured, 172 of Remit's 233 findings, including 55 of 57 new secrets
-and every runner and environment change, had no related new finding from zizmor
-or poutine.
+[zizmor](https://github.com/zizmorcore/zizmor) audits what your workflows *are*:
+dangerous patterns in their current state, including script injection. Remit
+reports what a pull request *changed*, including authority increases that never
+become a zizmor alert because the end state isn't "bad" by a state rule: a job
+gaining `id-token: write`, a new secret reference, a changed environment, or a
+new action receiving write access. Run zizmor for what is dangerous, and Remit
+for what got wider. [benchmarks/README.md](https://github.com/adi271213/remit/blob/main/benchmarks/README.md)
+describes the historical PR replay and the field comparison with zizmor,
+poutine and actionlint, with their method and caveats.
 
 ## Results
 
@@ -162,8 +157,9 @@ edit the workflow that runs the check.
 <summary><b>Inherited token permissions</b></summary>
 
 A job without a `permissions` block gets the repository or organization default,
-which Remit can't see. When a PR adds such a job, or removes a job's
-`permissions` block, WF002 asks the author to declare permissions explicitly.
+which Remit can't see. When a PR adds such a job, removes a job's `permissions`
+block, or renames a job that declared permissions into one that doesn't, WF002
+asks the author to declare permissions explicitly.
 When a job that used the default starts declaring permissions, only levels above
 GitHub's narrowest possible default (`contents: read`, `packages: read`) are
 reported, so ordinary hardening PRs stay quiet. To compare against your real
@@ -182,20 +178,31 @@ default instead, pass it in:
 - Workflows are read from `.github/workflows/`, and local composite actions and
   reusable workflows are followed. Actions and reusable workflows from other
   repositories, and script files that a step runs, are not analysed. Inline
-  `run:` scripts are read for commands that bring in pull request content, not
-  executed or fully interpreted.
+  `run:` scripts are parsed for commands that bring in pull request content and
+  for the shell variables that carry it; they are never executed. The body of a
+  quoted heredoc that only writes a file the script never uses again
+  (`cat > notes.txt <<'EOF'`) is treated as text.
+- Script and template injection, where untrusted event text such as
+  `${{ github.event.comment.body }}` is expanded into a `run:` step, is not
+  detected. zizmor covers it.
 - Repository and organization settings are not visible: default token
   permissions, runner inventory, environment protection rules and secrets.
 - WF003 looks at trigger names, and at activity `types:` of existing
   `pull_request_target`, `workflow_run` and `issue_comment` triggers. Branch and
   path filter changes are not analysed.
 - Expressions are parsed but not evaluated. Paths are read in any spelling
-  (`github.event['pull_request']`, any letter case, `fromJSON(toJSON(...))`),
-  `format()` is expanded, and approval conditions in `if:` are checked for a
-  required label, author association or named user. Runner and environment
-  selections resolve only through direct `${{ matrix.<field> }}` references into
-  a static matrix of up to 256 rows, and are otherwise reported as unresolved; a
-  `workflow_run` job's `if:` is checked for whether it rules out pull request runs.
+  (`github.event['pull_request']`, any letter case, `fromJSON(toJSON(...))`), and
+  `format()` is expanded. Runner and environment selections resolve only through
+  direct `${{ matrix.<field> }}` references into a static matrix of up to 256
+  rows, and are otherwise reported as unresolved; a `workflow_run` job's `if:` is
+  checked for whether it rules out pull request runs.
+- An approval gate is a job `if:` that requires a named label, an `OWNER`,
+  `MEMBER` or `COLLABORATOR` author association, or a named user on every path
+  to true; a permission lookup in a step; or an environment. Negated checks are
+  not gates. When a gate is removed, or a comment gate starts accepting someone
+  new, an existing pull request checkout is reported again as WF010, with
+  `gateRemoved` or `gateChanged`. Environment protection rules themselves are
+  not visible.
 - YAML merge keys (`<<`) and recursive aliases are rejected as errors.
 - A renamed file is matched only if its content is identical; an edited rename
   is treated as a new file and can produce findings for unchanged settings.
@@ -206,13 +213,24 @@ default instead, pass it in:
 - WF010 and WF011 follow pull request references through environment variables,
   `$GITHUB_ENV`, step and job outputs, and action inputs within the repository.
   Within a script, shell variables are followed line by line. Other string
-  manipulation, and files passed between jobs, are not traced. In a privileged
-  job, the analysis is `incomplete` rather than `complete` when pull request data
-  reaches code in a way it can't follow: event data used whole or through a
-  computed index, an action from another repository given pull request content
-  in an input, or a script that uses it with `eval`, a command named by a command
-  substitution, or `${!name}`. [docs/RULES.md](https://github.com/adi271213/remit/blob/main/docs/RULES.md)
-  lists every case.
+  manipulation, and files passed between jobs, are not traced.
+- In a `pull_request_target`, `workflow_run` or `issue_comment` job, new or
+  changed configuration makes the analysis `incomplete` rather than `complete`
+  when pull request data reaches code in a way that can't be followed:
+  - event data used whole (`toJSON(github.event)`), through a computed index,
+    or in an expression that can't be parsed, reaching a script, an `env:` or
+    an action;
+  - a pull request number passed through `fromJSON()`, or a `format()` whose
+    text can't be resolved;
+  - pull request content given in an input to an action other than
+    `actions/checkout`, `actions/upload-artifact` and `actions/labeler`;
+  - a script that uses it with `eval`, a command whose name comes from a
+    command substitution (`$(printf git) checkout …`), or `${!name}`. A
+    substitution that only builds an argument or a value does not count;
+  - a `uses:`, `container:` or `services.*.image` chosen by an expression.
+
+  [docs/RULES.md](https://github.com/adi271213/remit/blob/main/docs/RULES.md)
+  describes each case.
 - WF012 knows the caching defaults of the actions it lists, by major version
   read from the reference. An action pinned to a SHA, or one not listed, is not
   assumed to cache, and `package.json` is not read to see whether setup-node's
