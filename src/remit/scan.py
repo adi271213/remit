@@ -9,7 +9,7 @@ from .sources import MAX_FILE, Oversized, Snapshot
 from .contexts import compare_contexts
 from .conditions import workflow_run_excludes_pull_requests
 from .checkouts import Checkout, weakened
-from .flows import PRIVILEGED_TRIGGERS, Code, Control, LocalCode, gate
+from .flows import PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, gate, gate_principals
 from .expressions import IDENTIFIER
 from .yaml_limits import MAX_ALIASES, validate_graph
 
@@ -37,7 +37,8 @@ MINIMUM_DEFAULT = {**{scope: "none" for scope in SCOPES}, "contents": "read", "p
 LIMITATIONS = [
     "Compares supported configured capabilities, not actual runtime access or PR safety.",
     "Does not inspect executed scripts, remote actions/workflows, cloud trust, or environment guards.",
-    "Trigger filter changes and secret delivery to individual steps are outside coverage.",
+    "Branch and path filter changes, activity types of triggers other than pull_request_target, workflow_run "
+    "and issue_comment, and secret delivery to individual steps are outside coverage.",
     "Trigger review covers selected event names only: " + ", ".join(sorted(REVIEW_TRIGGERS)) + ".",
     "Runner ownership/inventory and environment secret/protection settings are not observed. Standard runner "
     "labels follow a documented convention list.",
@@ -280,6 +281,10 @@ def _expressions(value, _budget=None):
                 raise ValueError("Unclosed workflow expression.")
 
 
+def _principal_text(principals) -> str:
+    return " or ".join(sorted(principals)) or "nobody"
+
+
 def _secret_expression(expression: str) -> tuple[set[str], bool]:
     names = set()
     unknown = False
@@ -374,6 +379,29 @@ def _safe_triggers(document: dict) -> set[str]:
         return set()
 
 
+# Activity types each privileged trigger runs on when the workflow names none.
+DEFAULT_TYPES = {
+    "pull_request_target": {"opened", "synchronize", "reopened"},
+    "workflow_run": {"completed", "requested", "in_progress"},
+    "issue_comment": {"created", "edited", "deleted"},
+}
+
+
+def _activity_types(document: dict, trigger: str) -> set[str] | None:
+    """The activity types a trigger runs on, or None when they can't be read."""
+    on = document.get("on")
+    settings = on.get(trigger) if isinstance(on, dict) else None
+    if settings is None or (isinstance(settings, dict) and "types" not in settings):
+        return set(DEFAULT_TYPES[trigger])
+    if not isinstance(settings, dict):
+        return None
+    types = settings["types"]
+    types = [types] if isinstance(types, str) else types
+    if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+        return None
+    return {t.strip().casefold() for t in types}
+
+
 def _publishes(document: dict) -> bool:
     """True for a dedicated release workflow: it runs on releases or pushed tags, and
     otherwise only when started by hand. A CI workflow that also runs on tags is not one."""
@@ -412,7 +440,7 @@ def audit(snapshot: Snapshot, defaults=None, *, repository: str | None = None) -
     # Keep what can hide an audited finding: unreadable files or triggers, and local code
     # that could not be followed. Unresolved runners or secrets don't affect these rules.
     report["diagnostics"] = [d for d in report["diagnostics"]
-                             if d["job"] is None or d.get("area") == "local-code"]
+                             if d["job"] is None or d.get("area") in ("local-code", "pull-request-content")]
     report["limitations"] = [AUDIT_LIMITATION, *report["limitations"]]
     report["analysis"] = "complete"
     if report["diagnostics"]:
@@ -494,6 +522,12 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
         if workflow is not None and workflow != path:
             item["workflow"] = workflow  # the finding sits in a local action or reusable workflow
         report["findings"].append(item)
+
+    for side, snapshot in (("base", base), ("head", head)):
+        for path, reason in sorted(snapshot.errors.items()):
+            diagnostic(path, side, reason, error=True)
+            if path not in report["examinedFiles"]:
+                report["examinedFiles"].append(path)
 
     if defaults is not None:
         defaults = permissions(defaults)
@@ -577,6 +611,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
         if len(documents) != 2:
             continue
         before, after = documents["base"], documents["head"]
+        removed_explicit_job = any(
+            name not in after["jobs"] and isinstance(job, dict) and "permissions" in job
+            for name, job in before["jobs"].items()
+        )
         # Whole-workflow walks: jobs in dependency order, so needs outputs carry across.
         workflow_flows = {
             side: local.workflow(path, documents[side], nodes[side].root if nodes[side] else None)
@@ -589,6 +627,20 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                         f"Review-sensitive trigger {trigger} introduced. "
                         "Review who can invoke it and token/secret access.",
                         lines.trigger(trigger))
+            # An existing privileged trigger that now runs on more activity: removing the labeled
+            # gate of a pull_request_target, or adding opened / synchronize, lets any pull request
+            # start the workflow without a person approving it first.
+            for trigger in sorted(old_triggers & new_triggers & set(DEFAULT_TYPES)):
+                old_types, new_types = _activity_types(before, trigger), _activity_types(after, trigger)
+                if old_types is None or new_types is None or not new_types - old_types:
+                    continue
+                added = ", ".join(sorted(new_types - old_types))
+                lost_gate = trigger == "pull_request_target" and old_types <= {"labeled", "unlabeled"}
+                finding("WF003", path, None, {"trigger": trigger, "types": sorted(old_types)},
+                        {"trigger": trigger, "types": sorted(new_types)},
+                        f"Review-sensitive trigger {trigger} now also runs on {added}"
+                        + (", so it no longer waits for a maintainer's label" if lost_gate else "")
+                        + ". Review who can start it and what it runs.", lines.trigger(trigger))
         except ValueError as exc:
             diagnostic(path, "comparison", str(exc), error=True)
         for name, new_job in sorted(after["jobs"].items()):
@@ -620,7 +672,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 # Explicit (or absent) -> inherited default. The default is not visible,
                 # so report the switch itself unless the old map was already maximal. A new
                 # job in a workflow whose jobs already used the default changes nothing.
-                if old_job is None and _uses_default(before, defaults):
+                if old_job is None and _uses_default(before, defaults) and not removed_explicit_job:
                     pass
                 elif any(LEVELS[old_value[scope]] < max(LEVELS[x] for x in SCOPES[scope]) for scope in SCOPES):
                     granted = {scope: level for scope, level in old_value.items() if level != "none"}
@@ -770,11 +822,27 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             base_triggers = privileged(before, base.files.get(base_path) is not None and old_job is not None)
             head_gate = gate(after, new_job, head_triggers)
             base_gate = gate(before, old_job, base_triggers) if old_job is not None else None
+            # A comment gate that now lets through someone the base did not (another user, or a
+            # named user in place of the repository's owners and members) approves nothing.
+            base_who = gate_principals(before, old_job, base_triggers) if base_gate else None
+            head_who = gate_principals(after, new_job, head_triggers) if head_gate else None
+            widened = base_who is not None and head_who is not None and not head_who <= base_who
+            if widened:
+                head_gate = None
+            # Event data that reaches code in a way that can't be followed: never call that complete.
+            old_unresolved = {u.key for u in flows["base"][0] if isinstance(u, Unresolved)} if base_triggers \
+                else set()
+            for item in dict.fromkeys(u for u in flows["head"][0] if isinstance(u, Unresolved)):
+                if item.key not in old_unresolved:
+                    diagnostic(item.file, "head", item.reason, job=name, area="pull-request-content")
 
             def keyed(fetch, gate_):
                 rule = "WF011" if fetch.mutable and gate_ else "WF010"
                 return rule, fetch.kind, " ".join(fetch.ref.split()).casefold(), fetch.file
             old_keys = {keyed(f, base_gate) for f in flows["base"][1]} if base_triggers else set()
+            # Content that was brought in only after an approval, and now is brought in without one.
+            ungated = {keyed(f, None) for f in flows["base"][1]} if base_triggers and base_gate and not head_gate \
+                else set()
             capabilities = list(granted)
             if unreadable_permissions:
                 capabilities.append("token permissions that could not be read")
@@ -785,7 +853,8 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             seen = set()
             for fetch in flows["head"][1]:
                 key = keyed(fetch, head_gate)
-                if key in old_keys or key in seen:
+                lost_gate = key in ungated
+                if (key in old_keys and not lost_gate) or key in seen:
                     continue
                 seen.add(key)
                 after_value = {"kind": fetch.kind, "ref": fetch.ref, "triggers": sorted(head_triggers),
@@ -800,9 +869,21 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 else:
                     if fetch.runner:
                         after_value["runBy"] = fetch.runner
+                    if lost_gate and widened:
+                        after_value["gateChanged"] = {"before": sorted(base_who), "after": sorted(head_who)}
+                        opening = (f"Job {name} runs on {trigger_text} and its comment command now accepts "
+                                   f"{_principal_text(head_who - base_who)}, not only "
+                                   f"{_principal_text(base_who)}, before it brings in pull request content "
+                                   f"({fetch.ref}){via}")
+                    elif lost_gate:
+                        after_value["gateRemoved"] = base_gate
+                        opening = (f"Job {name} runs on {trigger_text} and no longer waits for {base_gate} before it "
+                                   f"brings in pull request content ({fetch.ref}){via}")
+                    else:
+                        opening = (f"Job {name} runs on {trigger_text} and {'' if _audit else 'now '}brings in pull "
+                                   f"request content ({fetch.ref}){via}")
                     finding("WF010", fetch.file, name, None, after_value,
-                            f"Job {name} runs on {trigger_text} and {'' if _audit else 'now '}brings in pull "
-                            f"request content ({fetch.ref}){via}. The job has {capability_text}. "
+                            f"{opening}. The job has {capability_text}. "
                             + _execution_text(fetch.runner), fetch.line, workflow=path)
     report["findings"] = _merge_shared(report["findings"])
     if report["inheritedComparisons"]:

@@ -6,6 +6,8 @@ than once per nesting level, so its cost grows linearly with the line.
 """
 import re
 
+from .expr import expression_end, expression_spans
+
 # Characters that can end a word or open a quote, an expression or a substitution.
 _SPECIAL = re.compile(r"""[\s;&|()'"`\\$]""")
 # Inside single quotes only the closing quote matters, and a ${{ }} expression, which GitHub
@@ -83,7 +85,7 @@ def commands(text: str) -> list[list[tuple[int, int, list[tuple[int, int]]]]]:
             position = at + 2
         elif char == "$" and text.startswith("{{", at + 1):
             word_start = at if word_start is None else word_start
-            end = text.find("}}", at + 3)
+            end = expression_end(text, at)
             position = end + 2 if end >= 0 else length
         elif char == "$" and text.startswith("(", at + 1):
             word_start = at if word_start is None else word_start
@@ -98,7 +100,7 @@ def commands(text: str) -> list[list[tuple[int, int, list[tuple[int, int]]]]]:
                 if inner.group() == "'":
                     position = inner.end()
                     break
-                end = text.find("}}", inner.end())
+                end = expression_end(text, inner.start())
                 if end < 0:
                     break
                 at = end + 1
@@ -144,7 +146,7 @@ def _one_word(word: str) -> bool:
     parts, position = [], 0
     while (start := word.find("${{", position)) >= 0:  # ${{ }} expressions are not shell braces
         parts.append(word[position:start])
-        end = word.find("}}", start + 3)
+        end = expression_end(word, start)
         position = end + 2 if end >= 0 else len(word)
     parts.append(word[position:])
     return _BRACE.search("".join(parts)) is None
@@ -250,3 +252,153 @@ def git_subcommands(line: str) -> list[tuple[str, int]]:
                     break
                 maybe_value = False
     return found
+
+
+# Variable assignments a line makes: NAME=value, export / declare / local NAME=value, read NAME.
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=(.*)", re.DOTALL)
+_DECLARATIONS = frozenset({"export", "declare", "typeset", "local", "readonly"})
+_READERS = frozenset({"read", "mapfile", "readarray"})
+# read options whose value is the next word; -a names the array that receives the input.
+_READ_VALUE_OPTIONS = frozenset({"-d", "-n", "-N", "-p", "-t", "-u", "-i", "-C", "-c", "-O", "-s"})
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def shell_assignments(line: str) -> list[tuple[str, str | None]]:
+    """(name, value) for each shell variable the line sets, in order.
+
+    GitHub replaces ${{ }} expressions before the shell runs, so an unquoted expression is one
+    word here, as its value will be. The value is the assigned text with quotes kept; it is None
+    for read, mapfile and readarray, whose value comes from their input.
+    """
+    # Each ${{ is matched with its closing }}, read once from left to right: a pattern with a
+    # lazy .*? would rescan the rest of the line from every unclosed ${{.
+    expressions, parts, position = [], [], 0
+    for start, end in expression_spans(line):
+        parts.append(line[position:start] + f"__remit_expression_{len(expressions)}__")
+        expressions.append(line[start:end])
+        position = end
+    parts.append(line[position:])
+    text = "".join(parts)
+
+    def restore(value: str) -> str:
+        return re.sub(r"__remit_expression_(\d+)__", lambda m: expressions[int(m.group(1))], value)
+
+    found = []
+    for command in commands(text):
+        words = [text[start:end] for start, end, _ in command]
+        index = 0
+        while index < len(words) and (match := _ASSIGNMENT.fullmatch(words[index])):
+            found.append((match.group(1), restore(match.group(2))))
+            index += 1
+        if index >= len(words):
+            continue
+        head, rest = words[index], words[index + 1:]
+        if head in _DECLARATIONS:
+            for word in rest:
+                if (match := _ASSIGNMENT.fullmatch(word)):
+                    found.append((match.group(1), restore(match.group(2))))
+        elif head in _READERS:
+            skip = False
+            for word in rest:
+                if skip:
+                    skip = False
+                    continue
+                if word.startswith("<") or word.startswith(">"):
+                    break
+                if word in _READ_VALUE_OPTIONS:
+                    skip = True
+                elif word.startswith("-"):
+                    continue
+                elif _NAME.fullmatch(word):
+                    found.append((word, None))
+    return found
+
+
+def _unquoted(word: str) -> str:
+    """word without its single-quoted parts, which the shell reads as plain text."""
+    parts, position = [], 0
+    while (start := word.find("'", position)) >= 0:
+        parts.append(word[position:start])
+        end = word.find("'", start + 1)
+        position = len(word) if end < 0 else end + 1
+    parts.append(word[position:])
+    return "".join(parts)
+
+
+# Words that start a compound command or modify one; the command they run comes after them.
+_RESERVED = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "time", "{"})
+
+
+def dynamic_code(text: str, depth: int = 0) -> str | None:
+    """What in a script makes the command it runs depend on values: eval, a command name
+    produced by a command substitution ($(printf git) checkout ...), or an indirect expansion
+    (${!name}). None when it has none.
+
+    A substitution that only builds an argument or a value, as in git commit -m "$(...)" or
+    files=$(gh api ...), leaves the command itself in plain sight. Its body is a script of its
+    own and is read the same way, to a bounded depth.
+    """
+    for command in commands(text):
+        words = [text[start:end] for start, end, _ in command]
+        index = 0
+        while index < len(words) and (_ASSIGNMENT.fullmatch(words[index]) or words[index] in _RESERVED):
+            index += 1
+        if index < len(words) and command[index][2]:
+            return "a command name produced by a command substitution"
+        if words[index:index + 1] == ["eval"]:
+            return "eval"
+        if any("${!" in _unquoted(word) for word in words):
+            return "an indirect expansion (${!name})"
+        if depth < MAX_SUBSTITUTION_DEPTH:
+            for _, _, substitutions in command:
+                for start, end in substitutions:
+                    if (found := dynamic_code(text[start:end], depth + 1)):
+                        return found
+    return None
+
+
+# A heredoc whose delimiter is quoted: the shell expands nothing in its body.
+_QUOTED_HEREDOC = re.compile(r"""<<-?\s*(?:'([^'\s]+)'|"([^"\s]+)"|\\(\w+))""")
+_PLAIN_PATH = re.compile(r"[\w./-]+")
+
+
+def _written_file(words: list[str]) -> str | None:
+    """The file `cat > FILE` writes, when that is all the command does; a $VARIABLE target
+    such as $GITHUB_ENV is not a plain file, and what is written there is read again."""
+    if not words or words[0] != "cat":
+        return None
+    targets = []
+    for index, word in enumerate(words[1:], 1):
+        if word.startswith(">"):
+            target = word.lstrip(">") or (words[index + 1] if index + 1 < len(words) else "")
+            targets.append(target.strip("'\""))
+    return targets[0] if len(targets) == 1 and _PLAIN_PATH.fullmatch(targets[0]) else None
+
+
+def without_data_heredocs(script: str) -> str:
+    """script with the bodies of quoted heredocs that only write a file left blank.
+
+    cat > notes.txt <<'EOF' ... EOF writes text and runs none of it. A body is kept when another
+    command reads it (bash <<'EOF', or cat piped to a shell), when it goes to a variable's file
+    ($GITHUB_ENV), and when the script names the file again later, as a script that is written
+    and then run would.
+    """
+    if "<<" not in script:
+        return script
+    lines = script.split("\n")
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        match = _QUOTED_HEREDOC.search(line) if "<<" in line else None
+        if not match:
+            continue
+        found = commands(line)
+        output = _written_file([line[start:end] for start, end, _ in found[0]]) if len(found) == 1 else None
+        delimiter = next(group for group in match.groups() if group)
+        end = next((i for i in range(index, len(lines)) if lines[i].strip() == delimiter), None)
+        if output is None or end is None or output in "\n".join(lines[end + 1:]):
+            continue
+        lines[index:end] = [""] * (end - index)
+        index = end + 1
+    return "\n".join(lines)
