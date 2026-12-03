@@ -38,6 +38,9 @@ class Snapshot:
     # Reads another repository file (such as a local action's action.yml) on demand.
     # Returns None when the file is absent, unsafe or over budget.
     read: Callable[[str], str | None] | None = field(default=None, compare=False, repr=False)
+    # Workflow files that could not be read. Keeping these beside the readable files lets
+    # comparison continue while still making the report an error.
+    errors: dict[str, str] = field(default_factory=dict, compare=False)
 
 
 def merge_base(repo: str | Path, base: str, head: str) -> str | None:
@@ -104,7 +107,7 @@ def _fingerprint(start: bytes, handle) -> Oversized:
     return Oversized(digest.hexdigest())
 
 
-def _decode(files: dict[str, bytes]) -> dict[str, str]:
+def _decode(files: dict[str, bytes], errors: dict[str, str]) -> dict[str, str]:
     if len(files) > MAX_FILES or _stored(files) > MAX_TOTAL:
         raise InputError("Workflow snapshot exceeds file-count or total-byte limit.")
     result = {}
@@ -114,8 +117,8 @@ def _decode(files: dict[str, bytes]) -> dict[str, str]:
             continue
         try:
             result[name] = content.decode("utf-8-sig", errors="strict")
-        except UnicodeError as exc:
-            raise InputError("A workflow is not valid UTF-8.") from exc
+        except UnicodeError:
+            errors[name] = "Workflow is not valid UTF-8."
     return result
 
 
@@ -128,33 +131,52 @@ def directory(root: str | Path) -> Snapshot:
             raise InputError("Symlinked workflow directories are unsupported.")
     folder = root / ".github/workflows"
     blobs = {}
+    errors = {}
+    inputs = 0
     if folder.exists():
         if not folder.is_dir():
             raise InputError("Workflow directory is not a directory.")
         names = sorted(folder.iterdir())
         for path in names:
-            if not WORKFLOW.fullmatch(path.relative_to(root).as_posix()):
+            name = path.relative_to(root).as_posix()
+            if not WORKFLOW.fullmatch(name):
                 continue
+            inputs += 1
+            if inputs > MAX_FILES:
+                raise InputError("Workflow snapshot exceeds file-count or total-byte limit.")
             if path.is_symlink() or not path.is_file():
-                raise InputError("Workflow inputs must be regular files, not symlinks.")
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                errors[name] = "Workflow input is not a regular file or is a symlink."
+                continue
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise InputError("Workflow input is not a regular file.")
-                with os.fdopen(fd, "rb", closefd=False) as handle:
-                    content = handle.read(MAX_FILE + 1)
-                    if len(content) > MAX_FILE:
-                        content = _fingerprint(content, handle)
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
+                errors[name] = "Workflow input could not be read as a regular file."
+                continue
+            try:
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        errors[name] = "Workflow input is not a regular file."
+                        continue
+                    with os.fdopen(fd, "rb", closefd=False) as handle:
+                        content = handle.read(MAX_FILE + 1)
+                        if len(content) > MAX_FILE:
+                            content = _fingerprint(content, handle)
+                except (InputError, OSError) as exc:
+                    errors[name] = str(exc) if isinstance(exc, InputError) else "Workflow input could not be read."
+                    continue
             finally:
                 os.close(fd)
-            blobs[path.relative_to(root).as_posix()] = content
-            if len(blobs) > MAX_FILES or _stored(blobs) > MAX_TOTAL:
+            blobs[name] = content
+            if _stored(blobs) > MAX_TOTAL:
                 raise InputError("Workflow snapshot exceeds file-count or total-byte limit.")
-    files = _decode(blobs)
+    files = _decode(blobs, errors)
     digest = hashlib.sha256()
     for name, blob in sorted(blobs.items()):
         content = blob.encode() if isinstance(blob, Oversized) else blob
         digest.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
+    for name, reason in sorted(errors.items()):
+        if name not in blobs:
+            digest.update(name.encode() + b"\0error\0" + reason.encode())
     budget = _Budget()
 
     def read(path: str) -> str | None:
@@ -183,7 +205,7 @@ def directory(root: str | Path) -> Snapshot:
             os.close(fd)
         return _text(blob) if budget.allow(len(blob)) else None
 
-    return Snapshot("directory:sha256:" + digest.hexdigest(), files, _memoized(read))
+    return Snapshot("directory:sha256:" + digest.hexdigest(), files, _memoized(read), errors)
 
 
 def _git(repo: str | Path, *args: str) -> bytes:
@@ -213,6 +235,8 @@ def git_snapshot(repo: str | Path, ref: str) -> Snapshot:
         raise InputError("Git did not resolve a single commit.")
     entries = _git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", ".github/workflows")
     blobs = {}
+    errors = {}
+    inputs = 0
     total = 0
     for entry in entries.split(b"\0"):
         if not entry:
@@ -220,23 +244,42 @@ def git_snapshot(repo: str | Path, ref: str) -> Snapshot:
         meta, name_bytes = entry.split(b"\t", 1)
         try:
             name = name_bytes.decode("utf-8", errors="strict")
-        except UnicodeError as exc:
-            raise InputError("Workflow path is not UTF-8.") from exc
+        except UnicodeError:
+            candidate = name_bytes.decode("utf-8", errors="surrogateescape")
+            if candidate.startswith(".github/workflows/") and candidate.endswith((".yml", ".yaml")):
+                inputs += 1
+                if inputs > MAX_FILES:
+                    raise InputError("Workflow snapshot exceeds input limits.") from None
+                errors[f".github/workflows/<non-UTF-8 path {len(errors) + 1}>"] = "Workflow path is not UTF-8."
+            continue
         if not WORKFLOW.fullmatch(name):
             continue
-        mode, kind, oid = meta.decode().split()
-        if mode not in ("100644", "100755") or kind != "blob":
-            raise InputError("Git workflow input is not a regular file.")
-        size = int(_git(repo, "cat-file", "-s", oid))
-        if len(blobs) >= MAX_FILES:
+        inputs += 1
+        if inputs > MAX_FILES:
             raise InputError("Workflow snapshot exceeds input limits.")
+        try:
+            mode, kind, oid = meta.decode().split()
+        except (UnicodeError, ValueError):
+            errors[name] = "Git workflow metadata is invalid."
+            continue
+        if mode not in ("100644", "100755") or kind != "blob":
+            errors[name] = "Git workflow input is not a regular file."
+            continue
+        try:
+            size = int(_git(repo, "cat-file", "-s", oid))
+        except (InputError, ValueError):
+            errors[name] = "Git workflow input could not be read."
+            continue
         if size > MAX_FILE:
             blobs[name] = Oversized(oid)  # the object ID already identifies the content
             continue
         total += size
         if total > MAX_TOTAL:
             raise InputError("Workflow snapshot exceeds input limits.")
-        blobs[name] = _git(repo, "cat-file", "blob", oid)
+        try:
+            blobs[name] = _git(repo, "cat-file", "blob", oid)
+        except InputError:
+            errors[name] = "Git workflow input could not be read."
     budget = _Budget()
 
     def read(path: str) -> str | None:
@@ -259,4 +302,5 @@ def git_snapshot(repo: str | Path, ref: str) -> Snapshot:
         except (InputError, ValueError, IndexError):
             return None
 
-    return Snapshot(commit, _decode(blobs), _memoized(read))
+    files = _decode(blobs, errors)
+    return Snapshot(commit, files, _memoized(read), errors)
