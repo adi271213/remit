@@ -1,10 +1,11 @@
-"""Whether a job's if: condition rules out runs caused by pull requests.
+"""Whether a job's if: condition rules out runs that carry untrusted pull request content.
 
 GitHub expressions are parsed into a small tree and evaluated with three-valued logic:
 anything this module cannot know (functions, other properties) is UNKNOWN, and a
 condition only rules a case out when it is definitely false. Unparseable conditions
 rule nothing out.
 """
+import json
 import re
 
 UNKNOWN = object()
@@ -17,6 +18,48 @@ _UNKNOWNS = (UNKNOWN, FALSY_UNKNOWN, TRUTHY_UNKNOWN)
 PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target", "pull_request_review",
                        "pull_request_review_comment", "issue_comment", "merge_group", "workflow_run")
 WORKFLOW_RUN_EVENT = "github.event.workflow_run.event"
+
+
+class _Repository:
+    """A repository property whose value is unknown but whose identity is: the repository the
+    workflow runs in, or a fork. Two such values compare equal only when both the side and the
+    property (name, id, owner) match; a fork's value never equals the base's, and never null."""
+    __slots__ = ("side", "part")
+
+    def __init__(self, side, part):
+        self.side, self.part = side, part
+
+
+_BASE = {part: _Repository("base", part) for part in ("name", "id", "owner")}
+_FORK = {part: _Repository("fork", part) for part in ("name", "id", "owner")}
+# The repository a workflow runs in, wherever a condition can name it.
+BASE_FACTS = {
+    "github.repository": _BASE["name"], "github.event.repository.full_name": _BASE["name"],
+    "github.repository_id": _BASE["id"], "github.event.repository.id": _BASE["id"],
+    "github.repository_owner": _BASE["owner"], "github.event.repository.owner.login": _BASE["owner"],
+    "github.event.pull_request.base.repo.full_name": _BASE["name"],
+    "github.event.pull_request.base.repo.id": _BASE["id"],
+    "github.event.pull_request.base.repo.owner.login": _BASE["owner"],
+}
+
+
+def _fork_facts(prefix: str) -> dict:
+    """What a fork's head repository looks like under prefix (…head.repo or …head_repository)."""
+    return {f"{prefix}.full_name": _FORK["name"], f"{prefix}.id": _FORK["id"],
+            f"{prefix}.owner.login": _FORK["owner"], f"{prefix}.fork": True}
+
+
+# A run that brings in untrusted content: one caused by a pull request from a fork. A branch of
+# the repository itself can only be pushed by someone with write access. For workflow_run the
+# triggering run's pull_requests list is empty for a fork, so any head repository read from it
+# is not the base repository.
+FORK_FACTS = {
+    "workflow_run": {**_fork_facts("github.event.workflow_run.head_repository"),
+                     **_fork_facts("github.event.workflow_run.pull_requests[0].head.repo")},
+    # An unmerged pull request: a merged one was accepted by someone with write access.
+    "pull_request_target": {**_fork_facts("github.event.pull_request.head.repo"),
+                            "github.event.pull_request.merged": False},
+}
 # An index such as a['b'] is read up to 200 characters: without a bound, every unclosed "["
 # would be scanned to the end of the condition.
 TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>-?\d+(?:\.\d+)?)|(?P<op>==|!=|<=|>=|&&|\|\||[!<>(),\[\]])"
@@ -144,8 +187,10 @@ def _truth(value):
         return UNKNOWN
     if value is FALSY_UNKNOWN:
         return False
-    if value is TRUTHY_UNKNOWN:
+    if value is TRUTHY_UNKNOWN or isinstance(value, _Repository):
         return True
+    if isinstance(value, tuple):
+        return True  # an array
     return bool(value) if not isinstance(value, float) else value != 0
 
 
@@ -167,7 +212,7 @@ def _evaluate(node, facts):
     if kind == "prop":
         return facts.get(node[1], UNKNOWN)
     if kind == "call":
-        return UNKNOWN
+        return _call(node[1], [_evaluate(arg, facts) for arg in node[2]])
     if kind == "not":
         value = _truth(_evaluate(node[1], facts))
         return UNKNOWN if value is UNKNOWN else not value
@@ -197,9 +242,43 @@ def _evaluate(node, facts):
     return UNKNOWN
 
 
+def _call(name, args):
+    """The few functions whose result is known from known arguments: fromJSON of a literal
+    array of strings, and contains() over such an array or a string. Anything else is UNKNOWN."""
+    if name == "fromjson" and len(args) == 1 and isinstance(args[0], str):
+        try:
+            value = json.loads(args[0])
+        except ValueError:
+            return UNKNOWN
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return tuple(value)
+        return value if isinstance(value, str) else UNKNOWN
+    if name == "contains" and len(args) == 2 and isinstance(args[1], str):
+        haystack, needle = args
+        if isinstance(haystack, tuple):
+            return any(item.casefold() == needle.casefold() for item in haystack)
+        if isinstance(haystack, str):
+            return needle.casefold() in haystack.casefold()
+    return UNKNOWN
+
+
 def _compare(operator, left, right):
+    if isinstance(left, _Repository) or isinstance(right, _Repository):
+        if operator not in ("==", "!="):
+            return UNKNOWN
+        if isinstance(left, _Repository) and isinstance(right, _Repository):
+            if left.part != right.part:
+                return UNKNOWN
+            equal = left.side == right.side
+        elif (left is None and right.side == "fork") or (right is None and left.side == "fork"):
+            equal = False  # an empty pull_requests list: the base repository is never null
+        else:
+            return UNKNOWN  # a literal could be either repository's name
+        return equal if operator == "==" else not equal
     if left in _UNKNOWNS or right in _UNKNOWNS or operator not in ("==", "!="):
         return UNKNOWN
+    if isinstance(left, tuple) or isinstance(right, tuple):
+        return UNKNOWN  # arrays compare by reference
     if _kind(left) != _kind(right):
         # GitHub converts mismatched operands to numbers ('1' == 1, null == '' and
         # '0x1' == 1 are all true). Rather than reproduce those rules, a comparison
@@ -237,21 +316,54 @@ def _calls(node) -> set:
     return found
 
 
-def excludes_pull_request_runs(condition) -> bool:
-    """True when, for a workflow_run trigger, the condition is false whenever the triggering run
-    came from a pull request event."""
+def _untrusted_runs(trigger: str) -> list[dict]:
+    """The facts of every kind of run of trigger that can carry untrusted pull request content."""
+    common = {**BASE_FACTS, "github.event_name": trigger}
+    if trigger == "workflow_run":
+        return [{**common, **FORK_FACTS["workflow_run"], WORKFLOW_RUN_EVENT: event} for event in PULL_REQUEST_EVENTS]
+    return [{**common, **FORK_FACTS.get(trigger, {})}]
+
+
+def _false_for_all(condition, runs: list[dict]) -> bool:
     tree = _parse(condition)
     if tree is None:
         return False
     try:
-        return all(_truth(_evaluate(tree, {WORKFLOW_RUN_EVENT: event, "github.event_name": "workflow_run"})) is False
-                   for event in PULL_REQUEST_EVENTS)
+        return all(_truth(_evaluate(tree, facts)) is False for facts in runs)
     except RecursionError:  # not expected within the budgets; never a reason to hide a finding
         return False
 
 
+def excludes_pull_request_runs(condition, trigger: str = "workflow_run") -> bool:
+    """True when the condition is false for every run of trigger that can carry untrusted pull
+    request content: for workflow_run, a triggering run caused by a pull request event from a
+    fork; for pull_request_target, an unmerged pull request from a fork."""
+    return _false_for_all(condition, _untrusted_runs(trigger))
+
+
+def excludes_events(condition, events) -> bool:
+    """True when a step's condition is false for every one of the events (github.event_name)."""
+    events = list(events)
+    return bool(events) and _false_for_all(condition, [{"github.event_name": event} for event in events])
+
+
+def merged_only(document: dict, name: str) -> bool:
+    """True when a pull_request_target job is excluded for forks only because it requires the
+    pull request to be merged: then the content is trusted only at the commit that was merged."""
+    facts = [{**BASE_FACTS, "github.event_name": "pull_request_target",
+              **_fork_facts("github.event.pull_request.head.repo")}]
+    return not excludes_untrusted_runs(document, name, "pull_request_target", facts)
+
+
 def workflow_run_excludes_pull_requests(document: dict, name: str) -> bool:
     """True when job name, or a job it needs, only runs for workflow_run runs not caused by pull requests."""
+    return excludes_untrusted_runs(document, name, "workflow_run")
+
+
+def excludes_untrusted_runs(document: dict, name: str, trigger: str, runs: list[dict] | None = None) -> bool:
+    """True when job name, or a job it needs, never runs for a run of trigger that carries
+    untrusted pull request content."""
+    runs = _untrusted_runs(trigger) if runs is None else runs
     jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
     seen, pending = set(), [name]
     while pending:
@@ -260,7 +372,7 @@ def workflow_run_excludes_pull_requests(document: dict, name: str) -> bool:
         if current in seen or not isinstance(job, dict):
             continue
         seen.add(current)
-        if excludes_pull_request_runs(job.get("if")):
+        if _false_for_all(job.get("if"), runs):
             return True
         # A job that needs another runs only after it succeeds, unless its own
         # condition overrides that with a status function.

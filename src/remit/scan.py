@@ -7,7 +7,7 @@ import yaml
 
 from .sources import MAX_FILE, Oversized, Snapshot
 from .contexts import compare_contexts
-from .conditions import workflow_run_excludes_pull_requests
+from .conditions import excludes_events, excludes_untrusted_runs, merged_only
 from .checkouts import Checkout, weakened
 from .flows import PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, gate, gate_principals
 from .expressions import IDENTIFIER
@@ -811,15 +811,22 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     found = set(_triggers(document)) & set(PRIVILEGED_TRIGGERS) if exists else set()
                 except ValueError:
                     return set()
-                # A workflow_run job whose condition (or a needed job's) rules out runs caused by
-                # pull requests never receives pull request content through that trigger.
-                if "workflow_run" in found and workflow_run_excludes_pull_requests(document, job_name):
-                    found.discard("workflow_run")
+                # A job whose condition (or a needed job's) rules out every run that carries
+                # untrusted content (a fork's pull request, unmerged for pull_request_target)
+                # never receives pull request content through that trigger.
+                for trigger in ("workflow_run", "pull_request_target", "issue_comment"):
+                    if trigger in found and excludes_untrusted_runs(document, job_name, trigger) \
+                            and not (trigger == "pull_request_target" and merged_only(document, job_name)):
+                        found.discard(trigger)
                 return found
             head_triggers = privileged(after, True)
             if not head_triggers:
                 continue
             base_triggers = privileged(before, base.files.get(base_path) is not None and old_job is not None)
+            # A pull_request_target job that runs for a fork only once the pull request is merged
+            # trusts the merged commit, not a branch its author can still push to.
+            merged_gate = head_triggers == {"pull_request_target"} \
+                and excludes_untrusted_runs(after, name, "pull_request_target")
             head_gate = gate(after, new_job, head_triggers)
             base_gate = gate(before, old_job, base_triggers) if old_job is not None else None
             # A comment gate that now lets through someone the base did not (another user, or a
@@ -852,6 +859,12 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             trigger_text = ", ".join(sorted(head_triggers))
             seen = set()
             for fetch in flows["head"][1]:
+                if merged_gate and not fetch.mutable:
+                    continue
+                # The step cited as running the content: the first whose if: allows a trigger.
+                runner = next((text for text, condition in fetch.runners
+                               if not excludes_events(condition, head_triggers)), None) \
+                    if fetch.runners else fetch.runner
                 key = keyed(fetch, head_gate)
                 lost_gate = key in ungated
                 if (key in old_keys and not lost_gate) or key in seen:
@@ -867,8 +880,8 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                             f"before checkout (time-of-check to time-of-use). {_pin_advice(head_triggers)}",
                             fetch.line, workflow=path)
                 else:
-                    if fetch.runner:
-                        after_value["runBy"] = fetch.runner
+                    if runner:
+                        after_value["runBy"] = runner
                     if lost_gate and widened:
                         after_value["gateChanged"] = {"before": sorted(base_who), "after": sorted(head_who)}
                         opening = (f"Job {name} runs on {trigger_text} and its comment command now accepts "
@@ -884,7 +897,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                                    f"request content ({fetch.ref}){via}")
                     finding("WF010", fetch.file, name, None, after_value,
                             f"{opening}. The job has {capability_text}. "
-                            + _execution_text(fetch.runner), fetch.line, workflow=path)
+                            + _execution_text(runner), fetch.line, workflow=path)
     report["findings"] = _merge_shared(report["findings"])
     if report["inheritedComparisons"]:
         report["assumptions"].append(

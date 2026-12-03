@@ -402,3 +402,34 @@ def without_data_heredocs(script: str) -> str:
         lines[index:end] = [""] * (end - index)
         index = end + 1
     return "\n".join(lines)
+
+
+def without_comments(script: str) -> str:
+    """script with its shell comments blanked: a # that starts a word, outside quotes, to the end
+    of its line. # inside a word (${#name}, $#, a URL fragment) is not a comment."""
+    if "#" not in script:
+        return script
+    out, quote = [], None
+    for line in script.split("\n"):
+        kept, index = [], 0
+        while index < len(line):
+            char = line[index]
+            if quote:
+                if char == "\\" and quote == '"' and index + 1 < len(line):
+                    kept.append(line[index:index + 2])
+                    index += 2
+                    continue
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == "\\" and index + 1 < len(line):
+                kept.append(line[index:index + 2])
+                index += 2
+                continue
+            elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+                break
+            kept.append(char)
+            index += 1
+        out.append("".join(kept).rstrip() if len(kept) < len(line) else line)
+    return "\n".join(out)
