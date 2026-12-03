@@ -18,14 +18,14 @@ running a new third-party action with your secrets. Remit compares the base and
 head of every pull request and puts each of those changes on the line that
 introduced it, so reviewers can't miss them.
 
-- **Only what changed.** Unchanged configuration stays quiet, so ordinary PRs get no noise.
+- **Only what changed.** Unchanged configuration stays quiet; a PR is reported only for what it changes.
 - **Flags common pwn-request patterns.** Privileged workflows that start checking out, fetching or downloading pull request content, including the time-of-check to time-of-use trap after a label or comment approval.
 - **Right on the diff.** Findings appear as annotations in the PR's *Files changed* tab.
 - **Safe on untrusted PRs.** The PR is read as data and never executed; the analysis makes no network calls.
-- **Nothing to install.** A pinned Action with a hash-verified bundled parser; no secrets, `contents: read` only.
+- **Nothing to install.** A SHA-pinned Action with its YAML parser bundled (each file checked against a hash manifest); no secrets, `contents: read` only.
 
 > **Remit helps reviewers; it doesn't replace them.** It points at privilege
-> changes so a person can judge them, and it never blocks a merge. It can't see
+> changes so a person can judge them, and findings never fail its check. It can't see
 > code outside workflow files (a script a privileged job runs), code inside other
 > repositories' actions, or your repository's default token permissions, and a
 > pull request can edit the workflow that runs it. Pair it with a `CODEOWNERS`
@@ -73,12 +73,15 @@ JSON and SARIF reports carry the same data for tooling and GitHub code scanning.
 ## Quick start
 
 1. Copy [`examples/github-action-template.yml`](https://github.com/adi271213/remit/blob/main/examples/github-action-template.yml)
-   (45 lines) to `.github/workflows/remit.yml`.
+   (58 lines) to `.github/workflows/remit.yml`.
 2. Merge it.
 3. Open a pull request that touches a workflow and look at *Files changed*.
 
-The template checks out the base commit, fetches the PR head without checking it
-out, and runs the Action pinned to a full commit SHA:
+The template runs only when a PR touches `.github/` or an `action.yml`. It checks
+out the base commit and fetches the PR head without checking it out, both at
+depth 1, then deepens both histories only as far as needed (up to about 625
+commits) to find the commit the PR branched from, which is what Remit compares
+against. It runs the Action pinned to a full commit SHA:
 
 ```yaml
 - uses: adi271213/remit@9dd1827cc0afb8d2e9607f51d4e5c1bee9e6698d # v1.3
@@ -96,13 +99,13 @@ covers inputs, outputs, code scanning and troubleshooting.
 |---|---|
 | WF001 | A job's token scope increases (`none` → `read` → `write`), including new `id-token: write` (OIDC) |
 | WF002 | A job starts relying on the repository's default token permissions, or replaces them with permissions that may exceed the default |
-| WF003 | A newly added `pull_request_target`, `workflow_run`, `issue_comment`, `issues`, `discussion` or `discussion_comment` trigger |
+| WF003 | A newly added `pull_request_target`, `workflow_run`, `issue_comment`, `issues`, `discussion` or `discussion_comment` trigger, or an existing `pull_request_target`, `workflow_run` or `issue_comment` trigger that runs on more activity types |
 | WF004 | A job newly references a secret, or forwards all secrets (`secrets: inherit`, `toJSON(secrets)`) |
 | WF005 | A job's runner changes to a self-hosted, custom-label, runner-group or unresolvable selection |
 | WF007 | A job's deployment environment is added, removed or changed |
 | WF008 | A matrix job pairs a runner with a different environment while the overall runner and environment sets stay the same |
 | WF009 | Third-party code (an action or reusable workflow) newly runs in a job with write scopes, OIDC, secrets or an environment |
-| WF010 | A `pull_request_target`, `workflow_run` or `issue_comment` job newly checks out, fetches or downloads pull request content: the "pwn request" |
+| WF010 | A `pull_request_target`, `workflow_run` or `issue_comment` job newly checks out, fetches or downloads pull request content (the "pwn request"), or keeps doing so after its approval gate is removed or its comment gate starts accepting someone new |
 | WF011 | An approval-gated privileged job checks out a pull request reference that can change after approval: time-of-check to time-of-use |
 | WF012 | A job with write scopes, OIDC, secrets or an environment, or in a release workflow, newly restores files from the Actions cache, including caching an action turns on by default in a newer version |
 | WF013 | A checkout stops setting `persist-credentials: false` where the token can write or is a custom token |
@@ -131,7 +134,7 @@ not a benchmark. Run zizmor for what is dangerous, and Remit for what got wider.
 
 A [field comparison](https://github.com/adi271213/remit/blob/main/benchmarks/README.md#field-comparison-446-commits-in-30-repositories)
 on 446 recent workflow commits in 30 popular repositories, picked by a rule,
-points the same way: 172 of Remit's 233 findings, including 55 of 57 new secrets
+points the same way: when it was measured, 172 of Remit's 233 findings, including 55 of 57 new secrets
 and every runner and environment change, had no related new finding from zizmor
 or poutine.
 
@@ -142,16 +145,18 @@ Every run reports an **analysis** status and a **review** status:
 | Analysis | Meaning | CLI exit | `require-complete` (default) | `advisory` |
 |---|---|---|---|---|
 | `complete` | All changed workflows were compared | 0 | pass | pass |
-| `incomplete` | Some context is unknown, e.g. a dynamic expression | 2 | fail | pass with warning |
+| `incomplete` | Some context is unknown, e.g. a dynamic expression, or pull request data reaching code in a way that can't be followed | 2 | fail | pass with warning |
 | `error` | Some input couldn't be parsed or read | 2 | fail | pass with warning |
 
 Review is `suggested` when there are findings, `none` when analysis is complete
 with no findings, and (in the Action) `unknown` when analysis is incomplete and
 nothing was found. Known findings are reported alongside incomplete or failed parts.
 
-**Findings never fail the step.** Remit is a review aid, not a merge gate: a
-clean report doesn't mean a PR is safe, and a PR can edit the workflow that runs
-the check.
+**Findings never fail the step.** Only an `incomplete` or `error` analysis
+does, and only in the default `require-complete` mode; the template uses
+`advisory`, and should stay out of required status checks. Remit is a review
+aid, not a merge gate: a clean report doesn't mean a PR is safe, and a PR can
+edit the workflow that runs the check.
 
 <details>
 <summary><b>Inherited token permissions</b></summary>
@@ -176,15 +181,21 @@ default instead, pass it in:
 
 - Workflows are read from `.github/workflows/`, and local composite actions and
   reusable workflows are followed. Actions and reusable workflows from other
-  repositories, and the contents of scripts, are not analysed.
+  repositories, and script files that a step runs, are not analysed. Inline
+  `run:` scripts are read for commands that bring in pull request content, not
+  executed or fully interpreted.
 - Repository and organization settings are not visible: default token
   permissions, runner inventory, environment protection rules and secrets.
-- WF003 looks at trigger names only. Filter changes on existing triggers
-  (branches, types, paths) are not analysed.
-- Expressions are not evaluated. Only direct `${{ matrix.<field> }}` references
-  into a static matrix of up to 256 rows are resolved, and a `workflow_run` job's
-  `if:` is checked for whether it rules out pull request runs; anything else is
-  reported as unresolved.
+- WF003 looks at trigger names, and at activity `types:` of existing
+  `pull_request_target`, `workflow_run` and `issue_comment` triggers. Branch and
+  path filter changes are not analysed.
+- Expressions are parsed but not evaluated. Paths are read in any spelling
+  (`github.event['pull_request']`, any letter case, `fromJSON(toJSON(...))`),
+  `format()` is expanded, and approval conditions in `if:` are checked for a
+  required label, author association or named user. Runner and environment
+  selections resolve only through direct `${{ matrix.<field> }}` references into
+  a static matrix of up to 256 rows, and are otherwise reported as unresolved; a
+  `workflow_run` job's `if:` is checked for whether it rules out pull request runs.
 - YAML merge keys (`<<`) and recursive aliases are rejected as errors.
 - A renamed file is matched only if its content is identical; an edited rename
   is treated as a new file and can produce findings for unchanged settings.
@@ -194,8 +205,14 @@ default instead, pass it in:
   changed, it makes that file's analysis `incomplete`.
 - WF010 and WF011 follow pull request references through environment variables,
   `$GITHUB_ENV`, step and job outputs, and action inputs within the repository.
-  Values computed in other ways (a script that builds a ref from pieces, files
-  passed between jobs) are not traced.
+  Within a script, shell variables are followed line by line. Other string
+  manipulation, and files passed between jobs, are not traced. In a privileged
+  job, the analysis is `incomplete` rather than `complete` when pull request data
+  reaches code in a way it can't follow: event data used whole or through a
+  computed index, an action from another repository given pull request content
+  in an input, or a script that uses it with `eval`, a command named by a command
+  substitution, or `${!name}`. [docs/RULES.md](https://github.com/adi271213/remit/blob/main/docs/RULES.md)
+  lists every case.
 - WF012 knows the caching defaults of the actions it lists, by major version
   read from the reference. An action pinned to a SHA, or one not listed, is not
   assumed to cache, and `package.json` is not read to see whether setup-node's
@@ -243,9 +260,9 @@ has a weekly scheduled audit workflow.
 ## Status
 
 Rule IDs, Action inputs and outputs, and the JSON report format stay compatible
-within a version; an incompatible change gets a new version number. Each release
-runs the test suite on Python 3.11–3.14, runs the Action end to end with networking
-disabled, and replays 74 historical public PRs. The replay's expected results
+within a version; an incompatible change gets a new version number. CI runs the
+test suite on Python 3.11–3.14 and the Action end to end with networking
+disabled, and the release checklist replays 74 historical public PRs. The replay's expected results
 were labelled by the project, so treat it as a regression suite rather than an
 accuracy measurement. Feedback from real repositories is the most useful thing
 you can send: open a [trial feedback issue](https://github.com/adi271213/remit/issues/new?template=trial_feedback.md).

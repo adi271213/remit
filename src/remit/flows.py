@@ -14,7 +14,8 @@ import re
 import yaml
 
 from .checkouts import Checkout
-from .shell import git_subcommands, without_new_branch_names
+from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
+from .shell import dynamic_code, git_subcommands, shell_assignments, without_data_heredocs, without_new_branch_names
 from .sources import Snapshot, safe_relative
 
 # Triggers whose runs hold the base repository's secrets and write token while
@@ -47,7 +48,27 @@ APPLIES_PATCH = re.compile(r"\|\s*(?:git\s+apply|git\s+am|patch)\b", re.IGNORECA
 GH_REPO_CLONE = re.compile(r"\bgh\s+repo\s+clone\b", re.IGNORECASE)
 # git subcommands that put the content a reference names into the workspace. The reference (or
 # a variable carrying it) must be on the same line.
-CHECKOUT_SUBCOMMANDS = frozenset({"checkout", "switch", "reset", "fetch", "clone"})
+CHECKOUT_SUBCOMMANDS = frozenset({"checkout", "switch", "reset", "fetch", "clone", "pull", "worktree"})
+# git subcommands that bring in what a named remote holds.
+REMOTE_SUBCOMMANDS = frozenset({"fetch", "pull", "checkout", "switch", "reset", "merge", "worktree", "rebase",
+                                "cherry-pick"})
+# git remote add NAME URL / git remote set-url NAME URL: the name and the URL.
+REMOTE_URL = re.compile(r"\bremote\s+(?:add|set-url)\s+(?:-\S+\s+)*([A-Za-z0-9_.-]+)\s+(\S+)", re.IGNORECASE)
+# Package installs that fetch code from a Git URL or a GitHub archive.
+PACKAGE_INSTALL = re.compile(r"\b(?:pip3?|pipx|uv\s+pip|poetry|npm|pnpm|yarn|bun|gem|go|cargo)\s+"
+                             r"(?:install|i|add|get)\b", re.IGNORECASE)
+CODE_URL = re.compile(r"git\+|github:|github\.com|\.git\b|tarball|zipball|/archive/", re.IGNORECASE)
+# Writing a download or a pull request diff to a file, and commands that apply or unpack one.
+OUTPUT_FILE = re.compile(r"(?:(?<![<>&0-9])>|\btee\s+(?:-a\s+)?|\s-o\s*|\s--output[=\s]|\s-O\s+)\s*"
+                         r"[\"']?([A-Za-z0-9_./${}-]+)", re.IGNORECASE)
+APPLIES_FILE = re.compile(r"\b(?:git\s+(?:apply|am)|patch|tar|unzip)\b", re.IGNORECASE)
+JS_ARCHIVE_DOWNLOAD = re.compile(r"\bdownload(?:Tarball|Zipball)?Archive\s*\(", re.IGNORECASE)
+JS_PULL_REQUEST = re.compile(r"pull_request|workflow_run|head_ref|pulls\s*\.\s*get|issue\s*\.\s*number",
+                             re.IGNORECASE)
+# Reading the pull request's commit or branch from the event payload file.
+EVENT_FILE = re.compile(r"GITHUB_EVENT_PATH", re.IGNORECASE)
+EVENT_FILE_HEAD = re.compile(r"pull_request\s*\.\s*head\s*\.\s*(sha|ref)|workflow_run\s*\.\s*head_(sha|branch)",
+                             re.IGNORECASE)
 
 
 def script_fetch(line: str, subcommands=None) -> bool:
@@ -74,9 +95,7 @@ def script_checkout(line: str, subcommands=None) -> bool:
 DOWNLOAD = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
 ARCHIVE = re.compile(r"tarball|zipball|/archive/|\.(?:tar(?:\.gz)?|tgz|zip|diff|patch)\b"
                      r"|\|\s*(?:tar|unzip|git\s+apply|git\s+am|patch|sh|bash)\b", re.IGNORECASE)
-# Job conditions and steps that check who wrote a comment command.
-COMMENTER_CHECK = re.compile(r"author_association|\buser\s*\.\s*login\b|\bgithub\s*\.\s*(?:triggering_)?actor\b",
-                             re.IGNORECASE)
+# Steps that check who wrote a comment command.
 PERMISSION_LOOKUP = re.compile(r"getCollaboratorPermissionLevel|collaborators/[^\s'\"]+/permission|checkCollaborator",
                                re.IGNORECASE)
 # Inputs of slash-command actions that reject commenters below a permission level.
@@ -119,6 +138,80 @@ class Fetch:
     runner: str | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True)
+class Unresolved:
+    """Event data that reaches code in a way this analysis can't follow. Carried in the codes
+    list; in a privileged job it makes the analysis incomplete."""
+    reason: str
+    key: str     # equal for the same step on both sides of a change
+    file: str
+    line: int | None
+
+
+# Actions known to treat their inputs as data, not code or a reference to fetch.
+DATA_ACTIONS = frozenset({"actions/upload-artifact", "actions/labeler"})
+
+
+def _digest(value) -> str:
+    try:
+        text = json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError, RecursionError):
+        text = repr(value)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def unresolved_event_data(values) -> str | None:
+    """Why event data in these strings can't be followed, if it can't: the event (or a part of
+    it that holds pull request content) used whole, indexed by a computed value, or in an
+    expression that can't be parsed."""
+    for text in values:
+        for expression in expressions(text) if isinstance(text, str) else ():
+            reason = analyze(expression).unresolved
+            if reason:
+                return reason
+    return None
+
+
+def step_unresolved(step: dict) -> str | None:
+    """Why event data reaching this step's script, inputs or env can't be followed, if it can't."""
+    uses = step.get("uses") if isinstance(step.get("uses"), str) else ""
+    if "${{" in uses:
+        return "the action a step uses is chosen by an expression"
+    name = uses.split("@", 1)[0].strip().casefold()
+    if "run" not in step and (not uses or name in DATA_ACTIONS):
+        return None
+    reason = unresolved_event_data([step.get("run"), *_strings(step.get("with")), *_strings(step.get("env"))])
+    if reason:
+        where = "a script" if "run" in step else f"action {uses.strip()}"
+        return f"Event data reaches {where}, but {reason}, so whether it is pull request content can't be told."
+    return None
+
+
+def step_unresolved_in(step: dict, ctx: "Context") -> str | None:
+    """Why pull request content reaching this step can't be followed, given what it sees: an
+    action this analysis can't read that is passed pull request content, or a script that uses
+    it with eval, a command named by a command substitution or an indirect expansion. Called
+    for steps that don't already bring the content in."""
+    uses = step.get("uses") if isinstance(step.get("uses"), str) else ""
+    name = uses.split("@", 1)[0].strip().casefold()
+    if uses and not uses.startswith(LOCAL_PREFIXES) and name not in DATA_ACTIONS | {"actions/checkout"}:
+        options = step.get("with") if isinstance(step.get("with"), dict) else {}
+        for key, value in options.items():
+            taint = taint_of(value, ctx)
+            if taint:
+                return (f"Action {uses.strip()} is given pull request content ({taint.source}) in its {key} "
+                        f"input, and what it does with it can't be seen.")
+    run = step.get("run")
+    if isinstance(run, str) and (dynamic := dynamic_code(run)):
+        taint = taint_of(run, ctx, shell=True)
+        if taint is None and "${!" in run:
+            taint = next((t for t in ctx.env.values() if t), None)  # any variable can be named
+        if taint:
+            return (f"A script uses pull request content ({taint.source}) and {dynamic}, so which "
+                    f"command runs with it can't be told.")
+    return None
+
+
 def third_party_target(value: str, repository: str | None = None) -> str | None:
     """owner/repo[/path] for code from outside the repository, else None.
 
@@ -126,8 +219,10 @@ def third_party_target(value: str, repository: str | None = None) -> str | None:
     it by full name and a branch or tag (owner/repo/.github/workflows/x.yml@main) are its
     own code.
     """
-    if not isinstance(value, str) or value.startswith((*LOCAL_PREFIXES, "docker://")) or "${{" in value:
+    if not isinstance(value, str) or value.startswith(LOCAL_PREFIXES) or "${{" in value:
         return None
+    if value.startswith("docker://"):
+        return container_target(value)
     target = value.split("@", 1)[0].strip().casefold()
     if "/" not in target or target.split("/", 1)[0] in FIRST_PARTY_OWNERS:
         return None
@@ -138,6 +233,23 @@ def third_party_target(value: str, repository: str | None = None) -> str | None:
     if own and (target == own or target.startswith(own + "/")) and not FULL_SHA.fullmatch(ref):
         return None
     return target
+
+
+def container_target(value: str) -> str | None:
+    """A stable image repository key for a job, service or docker action container."""
+    if not isinstance(value, str) or "${{" in value:
+        return None
+    image = value.strip()
+    if image.startswith("docker://"):
+        image = image[len("docker://"):]
+    if not image:
+        return None
+    image = image.split("@", 1)[0]
+    slash = image.rfind("/")
+    colon = image.rfind(":")
+    if colon > slash:
+        image = image[:colon]
+    return "docker://" + image.casefold() if image else None
 
 
 @dataclass(frozen=True)
@@ -218,26 +330,16 @@ class Taint:
 
 
 def expressions(text: str) -> list[str]:
-    """The contents of each ${{ ... }} in text, as the lazy pattern \\$\\{\\{(.*?)\\}\\} would find them."""
-    found, position = [], 0
-    while (start := text.find("${{", position)) >= 0:
-        end = text.find("}}", start + 3)
-        if end < 0:
-            break
-        found.append(text[start + 3:end])
-        position = end + 2
-    return found
+    """The contents of each ${{ ... }} in text. A }} inside a quoted string does not close one."""
+    return [text[start + 3:end - 2] for start, end in expression_spans(text)]
 
 
 def without_expressions(text: str) -> str:
     """text with every complete ${{ ... }} removed."""
     parts, position = [], 0
-    while (start := text.find("${{", position)) >= 0:
-        end = text.find("}}", start + 3)
-        if end < 0:
-            break
+    for start, end in expression_spans(text):
         parts.append(text[position:start])
-        position = end + 2
+        position = end
     parts.append(text[position:])
     return "".join(parts)
 
@@ -350,6 +452,7 @@ def taint_of(value, ctx: Context, shell: bool = False) -> Taint | None:
     if IMMUTABLE_REF.search(value) or MUTABLE_REF.search(value):
         match = IMMUTABLE_REF.search(value) or MUTABLE_REF.search(value)
         found.append(Taint(match.group(0), bool(MUTABLE_REF.search(value)) and not IMMUTABLE_REF.search(value)))
+    direct = bool(found)
     for expression in expressions(value):
         found += [ctx.env_expression(m.group(1)) for m in ENV_REF.finditer(expression)]
         found += [ctx.outputs.get((m.group(1).casefold(), m.group(2).casefold()))
@@ -357,11 +460,32 @@ def taint_of(value, ctx: Context, shell: bool = False) -> Taint | None:
         found += [ctx.needs.get((m.group(1).casefold(), m.group(2).casefold()))
                   for m in NEEDS_OUTPUT_REF.finditer(expression)]
         found += [ctx.inputs.get(m.group(1).casefold()) for m in INPUT_REF.finditer(expression)]
+        # The parsed expression catches the spellings the patterns above don't: index syntax
+        # (github.event['pull_request']), fromJSON(toJSON(...)), format() and array elements.
+        analysis = analyze(expression)
+        if not direct:
+            found += [Taint(source, mutable) for source, mutable in analysis.content]
+        found += [_context_taint(parts, ctx) for parts in analysis.paths]
     if shell:
         found += [ctx.env.get(m.group(1)) for m in SHELL_VAR.finditer(without_expressions(value))]
         if pull_request_lookup(value):
             found.append(Taint("pull request data looked up while the job runs", True))
+        if EVENT_FILE.search(value) and (head := EVENT_FILE_HEAD.search(value)):
+            found.append(Taint("the event payload in $GITHUB_EVENT_PATH",
+                               (head.group(1) or head.group(2) or "").casefold() in ("ref", "branch")))
     return _combine(found)
+
+
+def _context_taint(parts: tuple, ctx: Context) -> Taint | None:
+    """The taint of a canonical env, steps, needs or inputs path, if it has one."""
+    if len(parts) >= 2 and parts[0] == "env":
+        return ctx.env_expression(parts[1])
+    if len(parts) >= 4 and parts[0] in ("steps", "needs") and parts[2] == "outputs":
+        table = ctx.outputs if parts[0] == "steps" else ctx.needs
+        return table.get((parts[1], parts[3]))
+    if len(parts) >= 2 and parts[0] == "inputs":
+        return ctx.inputs.get(parts[1])
+    return None
 
 
 # Expressions whose value never comes from the pull request in the privileged triggers.
@@ -466,23 +590,63 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
         # Compare by action, not version: a ref bump is not a new download.
         return "artifact", step["uses"].split("@", 1)[0], False
     if uses.startswith("actions/github-script@") and isinstance(options.get("script"), str):
-        if JS_ARTIFACT_DOWNLOAD.search(options["script"]) and "workflow_run" in options["script"]:
+        script = options["script"]
+        if JS_ARTIFACT_DOWNLOAD.search(script) and "workflow_run" in script:
             return "artifact", "github.rest.actions.downloadArtifact", False
+        archive = JS_ARCHIVE_DOWNLOAD.search(script)
+        if archive and JS_PULL_REQUEST.search(script):
+            mutable = bool(JS_MUTABLE.search(script)) or not JS_IMMUTABLE.search(script)
+            return "script", "github.rest.repos." + archive.group(0).rstrip("( "), mutable
     run = step.get("run")
     if isinstance(run, str):
-        lines = logical_lines(run)
+        lines = logical_lines(without_data_heredocs(run))
         subcommands = [git_subcommands(line) for line in lines]  # read once, used by both checks
         fetching = next((line for line, found in zip(lines, subcommands) if script_fetch(line, found)), None)
         if fetching is not None:
             return "script", " ".join(fetching.split()), True
         step_env = " ".join(_strings(step.get("env")))
-        for line, found in zip(lines, subcommands):
-            if RUN_DOWNLOAD.search(line) and ("workflow_run" in line or "workflow_run" in step_env):
-                return "artifact", " ".join(line.split()), False
-            if script_checkout(line, found) or (DOWNLOAD.search(line) and ARCHIVE.search(line)):
-                taint = taint_of(without_new_branch_names(line), ctx, shell=True)
-                if taint:
-                    return "script", _shown(line, taint), taint.mutable
+        return _script_fetch(lines, subcommands, ctx, step_env)
+    return None
+
+
+def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
+    """Pull request content a script brings in, following the script's own variables, the
+    remotes it adds and the files it downloads to, line by line."""
+    local = ctx.copy()
+    remotes, files = {}, {}  # remote name -> Taint; file name -> Taint
+    for line, found in zip(lines, subcommands):
+        for name, value in shell_assignments(line):
+            effect = (taint_of(line, local, shell=True) or UNRESOLVED) if value is None \
+                else _effect(value, local, shell=True)
+            local.set_variable(name, effect)
+        if RUN_DOWNLOAD.search(line) and ("workflow_run" in line or "workflow_run" in step_env):
+            return "artifact", " ".join(line.split()), False
+        names = {name for name, _ in found}
+        taint = None
+        if script_checkout(line, found) or (DOWNLOAD.search(line) and ARCHIVE.search(line)):
+            taint = taint_of(without_new_branch_names(line), local, shell=True)
+        if taint is None and PACKAGE_INSTALL.search(line) and CODE_URL.search(line):
+            taint = taint_of(line, local, shell=True)
+        if taint is None and names & REMOTE_SUBCOMMANDS:
+            words = set(re.split(r"[\s'\"]+", line))
+            taint = next((t for remote, t in remotes.items()
+                          if remote in words or any(w.startswith(remote + "/") for w in words)), None)
+        if taint is None and APPLIES_FILE.search(line):
+            words = set(re.split(r"[\s'\"<]+", line))
+            taint = next((t for file, t in files.items() if file in words), None)
+        if taint is not None:
+            return "script", _shown(line, taint), taint.mutable
+        if "remote" in names and (remote := REMOTE_URL.search(line)):
+            # The URL runs to the end of the command: an expression in it may hold spaces.
+            url_taint = taint_of(line[remote.start(2):], local, shell=True)
+            if url_taint:
+                remotes[remote.group(1)] = url_taint
+        diff = GH_PR_DIFF.search(line)
+        source = Taint("gh pr diff", True) if diff else (
+            taint_of(line, local, shell=True) if DOWNLOAD.search(line) else None)
+        if source is not None:
+            for output in OUTPUT_FILE.finditer(line, diff.end() if diff else 0):
+                files[output.group(1).strip("\"'")] = source
     return None
 
 
@@ -800,6 +964,37 @@ class LocalCode:
         """
         ctx = ctx if ctx is not None else Context()
         codes, fetches = [], []
+        container_line, container_node = _key(node, "container")
+        container = job.get("container")
+        image = (container if isinstance(container, str)
+                 else container.get("image") if isinstance(container, dict) else None)
+        image_line = container_line if isinstance(container, str) else _key(container_node, "image")[0]
+        target = container_target(image)
+        if target:
+            codes.append(Code(target, image, file, image_line))
+        elif isinstance(image, str) and "${{" in image:
+            codes.append(Unresolved("The job's container image is chosen by an expression.",
+                                    f"{file}|container|{image.strip()}", file, image_line))
+        job_env = unresolved_event_data(list(_strings(job.get("env"))))
+        if job_env:
+            codes.append(Unresolved(f"Event data reaches the job's environment, but {job_env}, so whether "
+                                    "it is pull request content can't be told.",
+                                    f"{file}|env|{_digest(job.get('env'))}", file, _key(node, "env")[0]))
+        services = job.get("services")
+        services_node = _key(node, "services")[1]
+        if isinstance(services, dict):
+            for service_name, service in services.items():
+                if not isinstance(service, dict):
+                    continue
+                service_node = _key(services_node, service_name)[1]
+                service_image = service.get("image")
+                target = container_target(service_image)
+                if target:
+                    codes.append(Code(target, service_image, file, _key(service_node, "image")[0]))
+                elif isinstance(service_image, str) and "${{" in service_image:
+                    codes.append(Unresolved(f"Service {service_name}'s image is chosen by an expression.",
+                                            f"{file}|service|{service_name}|{service_image.strip()}", file,
+                                            _key(service_node, "image")[0]))
         if isinstance(job.get("uses"), str):
             self._uses(job, job["uses"], file, _key(node, "uses")[0], codes, fetches, depth, seen, True, ctx)
         self._steps(file, job.get("steps"), _key(node, "steps")[1], codes, fetches, depth, seen, ctx,
@@ -819,6 +1014,10 @@ class LocalCode:
             step_ctx = ctx.copy()
             _apply_env(step_ctx, step.get("env"), ctx)
             found = fetch_of(step, step_ctx)
+            reason = step_unresolved(step) or (None if found else step_unresolved_in(step, step_ctx))
+            if reason:
+                line = _key(node, "uses")[0] or _key(node, "run")[0]
+                codes.append(Unresolved(reason, f"{file}|{_digest(step)}", file, line))
             # Only a job's own steps are all visible: inside a composite action, the calling
             # job's later steps could still run what was checked out.
             if found and job_steps and found[0] == "checkout" and documents_only(step) \
@@ -953,15 +1152,22 @@ class LocalCode:
 
 
 def gate(document: dict, job: dict, triggers: set[str]) -> str | None:
-    """How the workflow waits for a person before running, if it does."""
+    """How the workflow waits for a person before running, if it does.
+
+    Conditions are parsed, not searched for words: a label gate needs the condition to require
+    a named label (github.event.label.name == 'x', or contains(...labels.*.name, 'x')) on every
+    path to true, and a comment gate needs it to require an owner, member or collaborator, or a
+    named user. A negated check (!=, !contains) lets everyone else through and is no gate.
+    """
     on = document.get("on")
-    if isinstance(on, dict):
+    if isinstance(on, dict) and set(triggers) == {"pull_request_target"}:
         target = on.get("pull_request_target")
         types = target.get("types") if isinstance(target, dict) else None
-        if isinstance(types, list) and "labeled" in types:
+        types = [types] if isinstance(types, str) else types
+        # Only a run started by a label waits for one: [labeled, opened] also runs on open.
+        if isinstance(types, list) and types and all(t == "labeled" for t in types):
             return "a label"
-    condition = job.get("if") if isinstance(job.get("if"), str) else ""
-    if "label" in condition:
+    if requires_label(job.get("if")):
         return "a label"
     if job.get("environment"):
         return "environment approval"
@@ -973,13 +1179,31 @@ def gate(document: dict, job: dict, triggers: set[str]) -> str | None:
     return None
 
 
-def _checks_commenter(job: dict) -> bool:
-    condition = job.get("if") if isinstance(job.get("if"), str) else ""
+def _checks_permission(job: dict) -> bool:
+    """A step of the job looks up the commenter's permission on the repository."""
     for step in _job_steps(job):
         options = step.get("with") if isinstance(step.get("with"), dict) else {}
         if PERMISSION_INPUTS & set(options) or any(PERMISSION_LOOKUP.search(text) for text in _strings(step)):
             return True
-    return bool(COMMENTER_CHECK.search(condition))
+    return False
+
+
+def _checks_commenter(job: dict) -> bool:
+    return _checks_permission(job) or requires_trusted_commenter(job.get("if"))
+
+
+def gate_principals(document: dict, job: dict, triggers: set[str]) -> frozenset | None:
+    """Who can start a job gated by a comment command: the associations and named users its
+    conditions (and those of the jobs it needs) let through, and a step's permission lookup.
+    None for a job with another gate, or none."""
+    if gate(document, job, triggers) != "a comment command":
+        return None
+    found = set()
+    for item in [job, *_needed(document, job)]:
+        if _checks_permission(item):
+            found.add("a repository permission check")
+        found |= trusted_commenters(item.get("if")) or set()
+    return frozenset(found)
 
 
 def _needed(document: dict, job: dict) -> list:
