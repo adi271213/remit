@@ -29,6 +29,9 @@
 - SARIF fingerprints ignore `alsoBringsIn`, `allowUnsafePrCheckout` and a
   WF010's `gate`, so existing alerts keep their identity.
 
+Recorded runs: [CI on pull request #50](https://github.com/adi271213/remit/actions/runs/47248257215)
+and the [hosted contract](https://github.com/adi271213/remit/actions/runs/47318748647).
+
 ## Version 1.4.1 — 2026-12-03
 
 Fewer WF010/WF011 false positives, with no finding lost. On a blind sweep of 50
