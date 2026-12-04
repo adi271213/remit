@@ -31,6 +31,21 @@ REVIEW_GUIDANCE = {
               "environment-scoped settings and protection rules."),
 }
 MAX_VALUE_CHARS = 240
+# WF010 and WF011 carry a severity: high for pull request content an untrusted author can bring in
+# without review, medium for a mutable ref after approval (WF011), low for an approved commit.
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+SEVERITY_LABELS = {"high": "High, ungated", "medium": "Medium, mutable after approval",
+                   "low": "Low, gated hardening"}
+
+
+def by_severity(finding: dict) -> int:
+    """Sort key: high first, then findings without a severity and medium, then low."""
+    return SEVERITY_ORDER.get(finding.get("severity"), 1)
+
+
+def _message(item) -> str:
+    label = SEVERITY_LABELS.get(item.get("severity"))
+    return f"{label}: {item['message']}" if label else item["message"]
 
 
 def _text(value):
@@ -91,9 +106,14 @@ def markdown(report: dict) -> str:
         lines = [f"## {title}", "", f"Audited: {_identity(report['head'])}", ""]
     else:
         lines = [f"## {title}", "", f"Base: {_identity(report['base'])}", f"Head: {_identity(report['head'])}", ""]
-    # One heading per workflow file, then one table per job (workflow-level first).
+    counts = {level: sum(item.get("severity") == level for item in report["findings"]) for level in SEVERITY_ORDER}
+    if any(counts.values()):
+        lines += ["Severity: " + ", ".join(f"{count} {SEVERITY_LABELS[level].lower()}"
+                                           for level, count in counts.items() if count), ""]
+    # One heading per workflow file, then one table per job (workflow-level first); ungated pull
+    # request content first.
     files = {}
-    for item in report["findings"]:
+    for item in sorted(report["findings"], key=by_severity):
         files.setdefault(item["file"], {}).setdefault((item["job"], item.get("workflow")), []).append(item)
     shortened = False
     missing_value = False
@@ -109,7 +129,7 @@ def markdown(report: dict) -> str:
                 lines += [heading, "", "| Rule | Line | Finding |", "|---|---|---|"]
                 for item in items:
                     line = str(item["line"]) if isinstance(item.get("line"), int) else "—"
-                    lines.append("| " + " | ".join((_text(item["rule"]), line, _text(item["message"]))) + " |")
+                    lines.append("| " + " | ".join((_text(item["rule"]), line, _text(_message(item)))) + " |")
             else:
                 lines += [heading, "", "| Rule | Before | After | Change |", "|---|---|---|---|"]
             for item in [] if audit else items:
@@ -117,7 +137,7 @@ def markdown(report: dict) -> str:
                 after, short_after = _value(item["after"])
                 shortened |= short_before or short_after
                 missing_value |= item["before"] is None or item["after"] is None
-                lines.append("| " + " | ".join((_text(item["rule"]), before, after, _text(item["message"]))) + " |")
+                lines.append("| " + " | ".join((_text(item["rule"]), before, after, _text(_message(item)))) + " |")
             lines += ["", "Review:", ""]
             for rule in dict.fromkeys(item["rule"] for item in items):
                 guidance = REVIEW_GUIDANCE.get(rule, "Review the configured change and any analysis limitations.")

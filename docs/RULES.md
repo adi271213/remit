@@ -238,6 +238,38 @@ can write to the Actions cache of the branch the workflow runs on, which later
 trusted runs may restore. Without such a step it asks the reviewer to check
 whether the actions that follow execute or interpret the files.
 
+**Severity.** Every WF010 finding carries `severity`:
+
+- `high`: content the pull request author can bring in without anyone
+  approving it first. This is the pwn request; these findings come first in
+  `remit audit` output and in the Markdown summary, and are SARIF `error`s.
+- `low`: the job waits for a gate (a label, an environment approval, or a
+  comment command from a checked commenter, as for WF011) and then brings in the
+  approved, immutable commit (`head.sha`, `workflow_run.head_sha`). The code
+  still runs with privileges, but only after review: hardening, not an open
+  pwn request. The finding starts with `Gated:`, records the gate in
+  `after.gate`, and is a SARIF `note`. A gate that was removed or widened is
+  `high` again.
+
+WF011 findings are `medium` (SARIF `warning`). Other rules have no `severity`
+field and stay SARIF `warning`s. Nothing is suppressed by severity.
+
+**One finding per job.** When a job brings in pull request content more than
+once (a checkout and a later `git fetch`, or a checkout and an artifact), it
+gets one WF010 finding. The most severe source leads, then the first by line;
+the others are listed in the message and in `after.alsoBringsIn` (`kind`,
+`ref`, `file`, `line`). WF011 findings are not merged.
+
+**`allow-unsafe-pr-checkout`.** Current `actions/checkout` releases (v4.4.0,
+v5.1.0, v6.1.0, v7) refuse to check out a fork's pull request under
+`pull_request_target` and `workflow_run` unless the step sets
+`allow-unsafe-pr-checkout: true`. A pull request checkout that sets it, or sets
+it from an expression, says so in its WF010 or WF011 finding and records
+`after.allowUnsafePrCheckout` (`true` or `expression`). On a pull request diff,
+adding it to a checkout that was already reported is reported again. Without
+it, Remit still reports the checkout: older pinned releases don't refuse, and
+`ref:` alone doesn't show which release runs.
+
 A pull request reference is followed to where it is used through:
 
 - environment variables at workflow, job and step level (`${{ env.X }}`, or
@@ -312,7 +344,16 @@ runs can't be followed:
   whose text can't be rendered;
 - pull request content given in a `with:` input to an action other than
   `actions/checkout`, `actions/upload-artifact` and `actions/labeler`, since
-  what the action does with it isn't read;
+  what the action does with it isn't read. The one exception is the pull
+  request's immutable commit SHA (`head.sha`, `workflow_run.head_sha`,
+  `merge_commit_sha`, `head_commit.id`) given as the whole value of an input
+  that labels a report, such as a test reporter's `commit:` or a coverage
+  tool's `override_commit:`. It still counts when the input's name has a word
+  that selects or runs code (`ref`, `sha`, `branch`, `rev`, `repository`,
+  `script`, `run`, `command`, `args`, `path`, `pr`, `patch` and others, so
+  `head-sha:` counts), when the action's name says it fetches or changes Git
+  content (`checkout`, `fetch`, `clone`, `download`, `git`, `merge` and
+  others), and for branch names and other mutable references;
 - a script that uses pull request content and also `eval`, a command whose name
   comes from a command substitution (`$(printf git) checkout …`, or backticks),
   or an indirect expansion (`${!name}`). A substitution that only builds an
@@ -326,8 +367,9 @@ inside a script, and files passed between jobs, are still not traced.
 
 Some privileged workflows wait for a maintainer first: a label
 (`types:` of `labeled` only, or an `if:` that requires a named label: `github.event.label.name == 'x'`
-or `contains(github.event.pull_request.labels.*.name, 'x')`), an environment approval, or a
-comment command from a checked commenter. If the
+or `contains(github.event.pull_request.labels.*.name, 'x')`; a side of `||` that requires
+`github.event_name == 'push'` or another event the job is not privileged for needs no label),
+an environment approval, or a comment command from a checked commenter. If the
 job then checks out a pull request reference that can move — a branch name
 (`head.ref`, `github.head_ref`, `workflow_run.head_branch`), `refs/pull/N/head`, the
 head repository's default branch, or `gh pr checkout` — the author can push new

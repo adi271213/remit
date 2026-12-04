@@ -143,6 +143,8 @@ class Fetch:
     # Every later step that could be that runner, in order, with its if: condition, so a step
     # whose condition rules out the job's trigger is not cited.
     runners: tuple = field(default=(), compare=False)
+    # actions/checkout's allow-unsafe-pr-checkout: "true", "expression" (set by one), or None.
+    unsafe: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -205,7 +207,7 @@ def step_unresolved_in(step: dict, ctx: "Context") -> str | None:
         options = step.get("with") if isinstance(step.get("with"), dict) else {}
         for key, value in options.items():
             taint = taint_of(value, ctx)
-            if taint:
+            if taint and not _commit_label(name, key, value, taint):
                 return (f"Action {uses.strip()} is given pull request content ({taint.source}) in its {key} "
                         f"input, and what it does with it can't be seen.")
     run = step.get("run")
@@ -217,6 +219,30 @@ def step_unresolved_in(step: dict, ctx: "Context") -> str | None:
             return (f"A script uses pull request content ({taint.source}) and {dynamic}, so which "
                     f"command runs with it can't be told.")
     return None
+
+
+# Input names that select or run code: a SHA given to one of these can be checked out or executed.
+CODE_INPUT_WORDS = frozenset({"ref", "refs", "sha", "branch", "rev", "revision", "checkout", "fetch", "clone",
+                              "repository", "repo", "script", "run", "command", "cmd", "args", "shell", "code",
+                              "entrypoint", "path", "pr", "pull", "patch", "diff", "tree", "worktree", "target"})
+# Actions whose name says they fetch or change Git content.
+CODE_ACTION = re.compile(r"checkout|fetch|clone|download|patch|apply|merge|rebase|cherry|worktree"
+                         r"|(?:^|[/_-])git(?:$|[_-])")
+_SHA_SOURCE = re.compile(r"(?:head[._]sha|merge_commit_sha|head_commit\.id)$")
+
+
+def _commit_label(action: str, key: str, value, taint: "Taint") -> bool:
+    """True when an action is given only the pull request's commit SHA as a label (a reporter's
+    commit:, a coverage tool's override_commit:): an immutable identifier, in an input whose name
+    doesn't select or run code, of an action whose name doesn't say it fetches code. A SHA is not
+    code; what matters is whether the action checks it out, and these inputs don't name that."""
+    if taint.mutable or not _SHA_SOURCE.search(taint.source) or CODE_ACTION.search(action):
+        return False
+    words = set(re.split(r"[^a-z0-9]+", str(key).casefold()))
+    if words & CODE_INPUT_WORDS:
+        return False
+    # The whole value is the expression: no other text that could make it a command or a path.
+    return isinstance(value, str) and bool(re.fullmatch(r"\s*\$\{\{[^}]*\}\}\s*", value))
 
 
 def third_party_target(value: str, repository: str | None = None) -> str | None:
@@ -667,6 +693,19 @@ DOCUMENT = re.compile(r"(?:[\w.-]+/)*(?:[\w.-]+\.(?:md|markdown|rst|adoc)"
                       r"|README|LICENSE|COPYING|NOTICE|AUTHORS|CHANGELOG)", re.IGNORECASE)
 
 
+def unsafe_checkout(step: dict) -> str | None:
+    """"true" when actions/checkout sets allow-unsafe-pr-checkout, "expression" when an expression
+    may set it, else None. Without it, current actions/checkout releases refuse to check out a
+    fork's pull request under pull_request_target and workflow_run."""
+    options = step.get("with") if isinstance(step.get("with"), dict) else {}
+    value = options.get("allow-unsafe-pr-checkout")
+    if _on(value):
+        return "true"
+    if isinstance(value, str) and "${{" in value:
+        return "expression"
+    return None
+
+
 def documents_only(step: dict) -> bool:
     """True when a checkout puts only documentation files in the workspace.
 
@@ -1062,7 +1101,7 @@ class LocalCode:
                 if found[0] == "script" and _runs_more(step.get("run")):
                     runners = (("the same script" + (f" (line {line})" if line else ""), None),)
                 fetches.append(Fetch(found[0], found[1], found[2], file, line, runners[0][0] if runners else None,
-                                     runners))
+                                     runners, unsafe_checkout(step) if found[0] == "checkout" else None))
             if isinstance(step.get("uses"), str):
                 uses_line = _key(node, "uses")[0]
                 cache = cache_use(step)
@@ -1201,7 +1240,7 @@ def gate(document: dict, job: dict, triggers: set[str]) -> str | None:
         # Only a run started by a label waits for one: [labeled, opened] also runs on open.
         if isinstance(types, list) and types and all(t == "labeled" for t in types):
             return "a label"
-    if requires_label(job.get("if")):
+    if requires_label(job.get("if"), triggers):
         return "a label"
     if job.get("environment"):
         return "environment approval"
