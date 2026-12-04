@@ -81,7 +81,8 @@ analysis             complete | incomplete | error
 review               none | suggested
 findings[]           rule, file, job, line, before, after, message; workflow when the finding
                      sits in a local action or reusable workflow; jobs[] ({workflow, job})
-                     when one change there reaches several jobs
+                     when one change there reaches several jobs; severity (high | medium |
+                     low) on WF010 and WF011
 diagnostics[]        file, side, job, kind (incomplete | error), reason
 renames[]            exact-content renames that were skipped
 examinedFiles[]      files that changed and were compared
@@ -94,7 +95,8 @@ action               (Action only) mode, reviewStatus, analysisExitCode
 
 A diagnostic in one file or job doesn't hide findings established elsewhere.
 In audit mode (`remit audit`), the comparison runs against an empty base and
-keeps only WF010 and WF011; `mode` is `audit` and `base` is null. Only
+keeps only WF010 and WF011, ordered high, medium, then low severity; `mode` is
+`audit` and `base` is null. Only
 diagnostics that can hide those rules (unreadable workflows or triggers, local
 code that couldn't be followed) are kept. Local-code diagnostics carry
 `area: local-code`.

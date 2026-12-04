@@ -1,5 +1,34 @@
 # Changelog
 
+## Version 1.4.2 — 2026-12-04
+
+- **WF010 and WF011 have a severity.** WF010 is `high` when the pull request
+  author can bring content in without review, and `low` (gated hardening) when
+  the job waits for a label, environment approval or checked comment command
+  and then checks out the approved, immutable commit. WF011 is `medium`.
+  `remit audit` and the Markdown summary list high findings first; SARIF levels
+  are `error`, `warning` and `note`. Nothing is suppressed by severity, and
+  other rules are unchanged.
+- **One WF010 per job.** A job that brings pull request content in more than
+  once gets one finding, led by its most severe source, with the others in the
+  message and in `after.alsoBringsIn`.
+- **A commit SHA given to a reporter is not `incomplete`.** The pull request's
+  immutable SHA as the whole value of an input such as a test reporter's
+  `commit:` or a coverage tool's `override_commit:` no longer makes the
+  analysis `incomplete`. Inputs and actions that can select or run code
+  (`ref`, `sha`, `head-sha`, `script`, a `checkout` or `git` action and
+  others), branch names and the whole event still do.
+- **`allow-unsafe-pr-checkout` is named.** A pull request checkout that opts
+  out of `actions/checkout`'s fork protection says so in its finding
+  (`after.allowUnsafePrCheckout`), and adding the opt-out to an existing
+  checkout is reported on a pull request diff.
+- **Label gates see past other events.** `github.event_name == 'push' || (… a
+  required label …)` is a label gate for a `pull_request_target` run, since that
+  run can't take the push side. `!=`, `startsWith` and an event the job is
+  privileged for are not skipped.
+- SARIF fingerprints ignore `alsoBringsIn`, `allowUnsafePrCheckout` and a
+  WF010's `gate`, so existing alerts keep their identity.
+
 ## Version 1.4.1 — 2026-12-03
 
 Fewer WF010/WF011 false positives, with no finding lost. On a blind sweep of 50
@@ -40,6 +69,9 @@ finding is still reported. The 74-PR replay is unchanged.
   triggers.** GitHub matches triggering workflows by name, and a fork pull
   request runs its own copy of the workflow files. Gate on
   `github.event.workflow_run.event` or the head repository instead.
+
+Recorded runs: [CI on pull request #48](https://github.com/adi271213/remit/actions/runs/47193827953)
+and the [hosted contract](https://github.com/adi271213/remit/actions/runs/47196851261).
 
 ## Version 1.4 — 2026-12-03
 

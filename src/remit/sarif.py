@@ -5,6 +5,9 @@ import json
 from . import __version__
 from .report import REVIEW_GUIDANCE
 
+# A finding's severity (WF010, WF011) as a SARIF level; findings without one stay warnings.
+LEVELS = {"high": "error", "medium": "warning", "low": "note"}
+
 INFORMATION_URI = "https://github.com/adi271213/remit"
 RULES = {
     "WF001": ("token-permission-increase", "A job's token permission scope increases."),
@@ -30,13 +33,18 @@ RULES = {
 }
 
 
+DESCRIPTIVE = frozenset({"runBy", "alsoBringsIn", "allowUnsafePrCheckout"})
+
+
 def _fingerprint(finding):
     # Stable across line moves, so code scanning keeps tracking the same alert.
     after = finding["after"]
-    if isinstance(after, dict) and "runBy" in after:
-        # runBy names a later step and its line; it describes the finding rather than
-        # identifying it, so an alert keeps its fingerprint when it is added or moves.
-        after = {key: value for key, value in after.items() if key != "runBy"}
+    if isinstance(after, dict):
+        # These describe the finding rather than identify it (the step that runs the content, the
+        # job's other sources, the checkout's opt-out, and for WF010 the gate it waits for), so an
+        # alert keeps its fingerprint when one is added or moves.
+        descriptive = DESCRIPTIVE | ({"gate"} if finding["rule"] == "WF010" else set())
+        after = {key: value for key, value in after.items() if key not in descriptive}
     identity = json.dumps([finding["rule"], finding["file"], finding["job"], after], sort_keys=True)
     return hashlib.sha256(identity.encode()).hexdigest()
 
@@ -47,11 +55,12 @@ def sarif(report: dict) -> dict:
         region = {"startLine": finding.get("line") or 1}
         results.append({
             "ruleId": finding["rule"],
-            "level": "warning",
+            "level": LEVELS.get(finding.get("severity"), "warning"),
             "message": {"text": finding["message"]},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": finding["file"]}, "region": region}}],
             "partialFingerprints": {"workflowPrivilegeCheck/v1": _fingerprint(finding)},
-            "properties": {"job": finding["job"], "before": finding["before"], "after": finding["after"]},
+            "properties": {"job": finding["job"], "before": finding["before"], "after": finding["after"],
+                           **({"severity": finding["severity"]} if "severity" in finding else {})},
         })
     notifications = [{
         "level": "error" if item["kind"] == "error" else "warning",

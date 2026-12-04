@@ -548,19 +548,41 @@ def _operands(node, op) -> list:
     return out
 
 
-def _requires(node, check, depth: int = 0) -> bool:
+def _requires(node, check, depth: int = 0, events: frozenset | None = None) -> bool:
     """True when the condition can only be true if `check` holds for one of its parts.
 
     a && b requires what either side requires; a || b requires what both sides do. Chains are
-    flattened, so only alternation between && and || nests, and that is bounded.
+    flattened, so only alternation between && and || nests, and that is bounded. With events
+    (the github.event_name values the run can have), a side of || that requires another event
+    name can't be the one that is true, so it needs no check.
     """
     if depth > MAX_NESTING:
         return False
     if isinstance(node, Binary) and node.op == "&&":
-        return any(_requires(part, check, depth + 1) for part in _operands(node, "&&"))
+        return any(_requires(part, check, depth + 1, events) for part in _operands(node, "&&"))
     if isinstance(node, Binary) and node.op == "||":
-        return all(_requires(part, check, depth + 1) for part in _operands(node, "||"))
+        parts = _operands(node, "||")
+        met = [_requires(part, check, depth + 1, events) for part in parts]
+        return any(met) and all(ok or _other_event(part, events, depth + 1) for ok, part in zip(met, parts))
     return check(node)
+
+
+_EVENT_NAME = ("github", "event_name")
+
+
+def _other_event(node, events: frozenset | None, depth: int = 0) -> bool:
+    """True when node can only be true for a github.event_name outside events:
+    github.event_name == 'push', alone or as a side of &&."""
+    if not events or depth > MAX_NESTING:
+        return False
+    if isinstance(node, Binary) and node.op == "&&":
+        return any(_other_event(part, events, depth + 1) for part in _operands(node, "&&"))
+    if isinstance(node, Binary) and node.op == "==":
+        for path, literal in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(path, Path) and path.parts == _EVENT_NAME and isinstance(literal, Literal) \
+                    and isinstance(literal.value, str):
+                return literal.value.casefold() not in {event.casefold() for event in events}
+    return False
 
 
 def _condition(text) -> object | None:
@@ -572,10 +594,11 @@ def _condition(text) -> object | None:
         return None
 
 
-def requires_label(condition) -> bool:
-    """True when an if: condition only passes for an event carrying a named label."""
+def requires_label(condition, events=None) -> bool:
+    """True when an if: condition only passes for an event carrying a named label. events: the
+    github.event_name values the run can have, when known."""
     tree = _condition(condition)
-    return tree is not None and _requires(tree, _label_check)
+    return tree is not None and _requires(tree, _label_check, events=frozenset(events) if events else None)
 
 
 def requires_trusted_commenter(condition) -> bool:
