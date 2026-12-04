@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **WF010 sees three more ways to fetch a pull request.** Each was reported
+  `complete` with no finding before:
+  - `git` run from an `actions/github-script` script (`exec.exec`,
+    `getExecOutput`, `execSync`, `execFile`, `spawn`) that fetches, pulls,
+    checks out, switches, resets, clones or adds a worktree for a `pull/` ref
+    or the pull request's commit or branch. A `pull/` ref or branch is WF011
+    behind an approval gate; the commit SHA is low.
+  - `gh api …/zipball/…` and `…/tarball/…` of the pull request's commit.
+  - A `codeload.github.com` archive downloaded with `curl` or `wget`.
+- **Commands after a download on the same line are followed.** A download saved
+  apart from the job's code stays quiet only while nothing opens it;
+  `curl -o pr.zip … && unzip pr.zip && ./build.sh` is now reported like the
+  same commands split across steps.
+
 ## Version 1.4.2 — 2026-12-04
 
 - **WF010 and WF011 have a severity.** WF010 is `high` when the pull request

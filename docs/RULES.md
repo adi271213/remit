@@ -202,10 +202,21 @@ request author controls. WF010 is reported when such a job newly:
   commands on the line. The name is recognised only when every option before
   it is one Remit knows takes no value; otherwise (`--pathspec-from-file -b X`,
   `-bc X`, a brace expansion such as `{a,X}`) nothing is ignored;
-- downloads an archive or patch of it (`curl` or `wget` naming a pull request
-  expression, fetching a tarball, zipball, `/archive/`, `.diff` or `.patch`, or
-  piping into `tar`, `unzip`, `git apply`, `patch` or a shell). A download of pull
-  request metadata, such as its labels, is not content and stays quiet;
+- downloads an archive or patch of it (`curl`, `wget` or `gh api` naming a pull
+  request expression, fetching a tarball, zipball, `/archive/`, a
+  `codeload.github.com` archive, `.diff` or `.patch`, or piping into `tar`,
+  `unzip`, `git apply`, `patch` or a shell). A download of pull request
+  metadata, such as its labels, is not content and stays quiet. A download
+  saved to a file of the job's choosing apart from its code is quiet only while
+  nothing extracts or runs it, including later commands on the same line
+  (`curl -o pr.zip … && unzip pr.zip && ./build.sh` is reported);
+- runs `git` from an `actions/github-script` script (`exec.exec('git', […])`,
+  `getExecOutput`, `execSync`, `execFile` or `spawn`) to fetch, pull, check out,
+  switch, reset, clone or add a worktree of a `pull/` ref or the pull request's
+  commit or branch: in the call itself, or read anywhere in the same script
+  (`context.payload.pull_request.head.sha`, `head_ref`, a `${{ }}` expression).
+  The script's own variables are not followed, so a pull request value read
+  anywhere in it counts;
 - downloads artifacts from the triggering run (`actions/download-artifact` with a
   `workflow_run` run ID, `dawidd6/action-download-artifact`, `gh run download`
   with a `workflow_run` run ID, or `downloadArtifact` in an `actions/github-script`
