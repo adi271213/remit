@@ -2,8 +2,7 @@
 
 Each false positive the sweep found has a test that it is now quiet, and each rule that made it
 quiet has tests that the dangerous shapes next to it still fire: an artifact extracted over a
-checkout (facebook/react, primer/react), a fork's pull request fetched and built
-(StarRocks/starrocks), and gates that anyone can satisfy.
+checkout, a fork's pull request fetched and built, and gates that anyone can satisfy.
 """
 from pathlib import Path
 import sys
@@ -68,7 +67,7 @@ class ArtifactDestinations(unittest.TestCase):
         self.assertEqual([], findings(workflow_run(steps, **kwargs)), steps)
 
     # The real catches: the workspace, the checkout, extraction over it.
-    def test_react_default_path_over_checkout_still_fires(self):
+    def test_artifact_default_path_over_checkout_still_fires(self):
         self.assert_fires(CHECKOUT + download() + "      - run: node ./scripts/release/publish.js\n")
 
     def test_default_path_without_checkout_still_fires(self):
@@ -83,7 +82,7 @@ class ArtifactDestinations(unittest.TestCase):
     def test_subdirectory_of_a_root_checkout_still_fires(self):
         self.assert_fires(CHECKOUT + download("scripts/ci") + "      - run: jq . scripts/ci/pr.json\n")
 
-    def test_primer_unzip_over_head_checkout_still_fires(self):
+    def test_artifact_unzip_over_head_checkout_still_fires(self):
         steps = ("      - uses: actions/checkout@v4\n        with:\n"
                  "          ref: ${{ github.event.workflow_run.head_branch }}\n"
                  "      - uses: actions/github-script@v7\n        with:\n          script: |\n"
@@ -180,7 +179,7 @@ class ArtifactDestinations(unittest.TestCase):
                    "          gh api \"repos/o/r/pulls/${pr_number}\" > pr.json\n")
         self.assert_quiet(steps)
 
-    def test_primer_pull_request_number_job_is_quiet(self):
+    def test_unzipped_pull_request_number_job_is_quiet(self):
         steps = ("      - uses: actions/github-script@v7\n        with:\n          script: |\n"
                  "            const fs = require('fs');\n"
                  "            const download = await github.rest.actions.downloadArtifact({\n"
@@ -284,7 +283,7 @@ class TrustedGates(unittest.TestCase):
                 "    runs-on: x\n    steps:\n" + HEAD_CHECKOUT)
         self.assertEqual([], findings(text))
 
-    def test_starrocks_fetch_and_build_without_gate_still_fires(self):
+    def test_ungated_pr_fetch_and_build_still_fires(self):
         steps = (CHECKOUT + "      - run: |\n"
                  "          git fetch origin pull/${{ github.event.pull_request.number }}/head:pr\n"
                  "          git checkout pr\n          source env.sh\n          mvn verify\n")

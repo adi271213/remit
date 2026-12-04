@@ -284,7 +284,7 @@ class LabelGateForOtherEvents(unittest.TestCase):
     """A side of || that only a push (or another unprivileged event) can take needs no label."""
 
     PUSH_OR_LABEL = ("github.event_name == 'push' || (github.event.action != 'closed' && "
-                     "contains(github.event.pull_request.labels.*.name, 'ui-preview'))")
+                     "contains(github.event.pull_request.labels.*.name, 'preview'))")
 
     def test_push_branch_is_skipped_for_pull_request_target(self):
         from remit.expr import requires_label
