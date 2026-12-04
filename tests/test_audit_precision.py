@@ -96,8 +96,10 @@ class ArtifactDestinations(unittest.TestCase):
                  "            }\n"
                  "      - run: for f in *.zip; do unzip -o \"$f\"; done\n"
                  "      - uses: stefanzweifel/git-auto-commit-action@v5\n")
-        rules = findings(workflow_run(steps))
-        self.assertEqual(2, rules.count(("WF010", "publish")), rules)
+        result = report(workflow_run(steps))["findings"]
+        self.assertEqual([("WF010", "publish")], [(f["rule"], f["job"]) for f in result], result)
+        self.assertEqual("high", result[0]["severity"])
+        self.assertEqual(["artifact"], [s["kind"] for s in result[0]["after"]["alsoBringsIn"]])
 
     def test_zip_extracted_into_the_workspace_still_fires(self):
         steps = ("      - uses: actions/github-script@v7\n        with:\n          script: |\n"
