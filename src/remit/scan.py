@@ -5,6 +5,7 @@ import re
 from typing import Any
 import yaml
 
+from .report import by_severity
 from .sources import MAX_FILE, Oversized, Snapshot
 from .contexts import compare_contexts
 from .conditions import excludes_events, excludes_untrusted_runs, merged_only
@@ -428,6 +429,7 @@ def _pin_advice(triggers) -> str:
 
 REPOSITORY_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 AUDIT_RULES = ("WF010", "WF011")
+
 AUDIT_LIMITATION = ("Audit mode reports the current state for WF010 and WF011 only: pull request content reachable "
                     "from pull_request_target, workflow_run and issue_comment jobs.")
 
@@ -436,7 +438,8 @@ def audit(snapshot: Snapshot, defaults=None, *, repository: str | None = None) -
     """Current-state report: where privileged workflows bring in pull request content."""
     report = compare(Snapshot("empty", {}), snapshot, defaults, repository=repository, _audit=True)
     report.update({"mode": "audit", "base": None, "renames": [], "inheritedComparisons": [], "assumptions": []})
-    report["findings"] = [f for f in report["findings"] if f["rule"] in AUDIT_RULES]
+    # Ungated pull request content first, approved hardening last; otherwise in the order found.
+    report["findings"] = sorted((f for f in report["findings"] if f["rule"] in AUDIT_RULES), key=by_severity)
     # Keep what can hide an audited finding: unreadable files or triggers, and local code
     # that could not be followed. Unresolved runners or secrets don't affect these rules.
     report["diagnostics"] = [d for d in report["diagnostics"]
@@ -516,9 +519,11 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             item["area"] = area
         report["diagnostics"].append(item)
 
-    def finding(rule, path, job, before, after, message, line=None, workflow=None):
+    def finding(rule, path, job, before, after, message, line=None, workflow=None, severity=None):
         item = {"rule": rule, "file": path, "job": job, "line": line,
                 "before": before, "after": after, "message": message}
+        if severity is not None:
+            item["severity"] = severity
         if workflow is not None and workflow != path:
             item["workflow"] = workflow  # the finding sits in a local action or reusable workflow
         report["findings"].append(item)
@@ -857,7 +862,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 capabilities.append("the repository's default token permissions")
             capability_text = "; ".join(capabilities) or "a read-only token"
             trigger_text = ", ".join(sorted(head_triggers))
+            # allow-unsafe-pr-checkout on each base checkout, to report one that newly opts out.
+            old_unsafe = {keyed(f, base_gate): f.unsafe for f in flows["base"][1]} if base_triggers else {}
             seen = set()
+            pending = []  # this job's WF010 findings, merged into one below
             for fetch in flows["head"][1]:
                 if merged_gate and not fetch.mutable:
                     continue
@@ -867,21 +875,35 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     if fetch.runners else fetch.runner
                 key = keyed(fetch, head_gate)
                 lost_gate = key in ungated
-                if (key in old_keys and not lost_gate) or key in seen:
+                newly_unsafe = bool(fetch.unsafe) and key in old_keys and not old_unsafe.get(key)
+                if (key in old_keys and not lost_gate and not newly_unsafe) or key in seen:
                     continue
                 seen.add(key)
                 after_value = {"kind": fetch.kind, "ref": fetch.ref, "triggers": sorted(head_triggers),
                                "privileges": capabilities}
                 via = f" through {fetch.file}" if fetch.file != path else ""
+                unsafe_text = ""
+                if fetch.unsafe:
+                    after_value["allowUnsafePrCheckout"] = fetch.unsafe
+                    unsafe_text = (f" The checkout {'now ' if newly_unsafe and not _audit else ''}sets "
+                                   + ("allow-unsafe-pr-checkout: true" if fetch.unsafe == "true"
+                                      else "allow-unsafe-pr-checkout from an expression")
+                                   + ", opting out of actions/checkout's refusal to check out a fork's pull "
+                                     "request in this trigger.")
                 if key[0] == "WF011":
                     finding("WF011", fetch.file, name, None, {**after_value, "gate": head_gate},
                             f"Job {name} waits for {head_gate} and then checks out a mutable pull request "
                             f"reference ({fetch.ref}){via}. The author can push new commits after approval and "
-                            f"before checkout (time-of-check to time-of-use). {_pin_advice(head_triggers)}",
-                            fetch.line, workflow=path)
+                            f"before checkout (time-of-check to time-of-use). {_pin_advice(head_triggers)}"
+                            + unsafe_text, fetch.line, workflow=path, severity="medium")
                 else:
                     if runner:
                         after_value["runBy"] = runner
+                    # A job that waits for a person and checks out the commit they approved: the content is
+                    # still run with privileges, but only after review. Hardening, not an open pwn request.
+                    gated = head_gate is not None and not lost_gate and not fetch.mutable
+                    if gated:
+                        after_value["gate"] = head_gate
                     if lost_gate and widened:
                         after_value["gateChanged"] = {"before": sorted(base_who), "after": sorted(head_who)}
                         opening = (f"Job {name} runs on {trigger_text} and its comment command now accepts "
@@ -892,12 +914,30 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                         after_value["gateRemoved"] = base_gate
                         opening = (f"Job {name} runs on {trigger_text} and no longer waits for {base_gate} before it "
                                    f"brings in pull request content ({fetch.ref}){via}")
+                    elif gated:
+                        opening = (f"Gated: job {name} runs on {trigger_text} and waits for {head_gate} before it "
+                                   f"{'' if _audit else 'now '}brings in the approved pull request commit "
+                                   f"({fetch.ref}){via}")
                     else:
                         opening = (f"Job {name} runs on {trigger_text} and {'' if _audit else 'now '}brings in pull "
                                    f"request content ({fetch.ref}){via}")
-                    finding("WF010", fetch.file, name, None, after_value,
-                            f"{opening}. The job has {capability_text}. "
-                            + _execution_text(runner), fetch.line, workflow=path)
+                    pending.append((fetch, after_value, f"{opening}. The job has {capability_text}. "
+                                    + _execution_text(runner) + unsafe_text, "low" if gated else "high"))
+            # One WF010 per job: the most severe source leads, the others are listed with it.
+            if pending:
+                pending.sort(key=lambda item: (item[3] != "high", item[0].line is None, item[0].line or 0))
+                fetch, after_value, message, severity = pending[0]
+                others = pending[1:]
+                if others:
+                    after_value["alsoBringsIn"] = [
+                        {"kind": f.kind, "ref": f.ref, "file": f.file, "line": f.line} for f, *_ in others]
+                    listed = "; ".join(f"{f.ref} ({f.file if f.file != path else 'line'}"
+                                       + (f" {f.line}" if f.line else "") + ")" for f, *_ in others)
+                    message += f" The job also brings in pull request content elsewhere: {listed}."
+                if any(item[3] == "high" for item in others):
+                    severity = "high"
+                finding("WF010", fetch.file, name, None, after_value, message, fetch.line, workflow=path,
+                        severity=severity)
     report["findings"] = _merge_shared(report["findings"])
     if report["inheritedComparisons"]:
         report["assumptions"].append(
