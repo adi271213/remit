@@ -33,6 +33,8 @@
   the repository's own name, new branch names and archives saved apart and
   never opened stay `complete`. It is never a finding.
 
+Recorded runs: [CI on pull request #54](https://github.com/adi271213/remit/actions/runs/47525347106).
+
 ## Version 1.4.2 — 2026-12-04
 
 - **WF010 and WF011 have a severity.** WF010 is `high` when the pull request
