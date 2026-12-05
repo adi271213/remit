@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## Version 1.4.3 — 2026-12-05
 
-- **WF010 sees three more ways to fetch a pull request.** Each was reported
+- **WF010 sees more ways to fetch a pull request.** Each was reported
   `complete` with no finding before:
   - `git` run from an `actions/github-script` script (`exec.exec`,
     `getExecOutput`, `execSync`, `execFile`, `spawn`) that fetches, pulls,
@@ -11,10 +11,27 @@
     behind an approval gate; the commit SHA is low.
   - `gh api …/zipball/…` and `…/tarball/…` of the pull request's commit.
   - A `codeload.github.com` archive downloaded with `curl` or `wget`.
+  - The same `git` commands run through a shell from a script
+    (`exec.exec('bash', ['-c', 'git fetch …'])`), `gh pr checkout` run from a
+    script, and a pull request commit passed to the script through the step's
+    `env:` and read as `process.env.NAME`.
+  - A zipball, tarball, `/archive/` or `codeload.github.com` URL requested from
+    a script (`fetch`, `github.request`) that reads the pull request's commit
+    or branch.
+  - Archives downloaded by a one-line script or PowerShell in a `run:` step
+    (`python -c … urlretrieve`, `node -e … https.get`, `iwr`).
 - **Commands after a download on the same line are followed.** A download saved
   apart from the job's code stays quiet only while nothing opens it;
   `curl -o pr.zip … && unzip pr.zip && ./build.sh` is now reported like the
   same commands split across steps.
+- **A fetch by a value Remit can't see is `incomplete`, not `complete`.** In a
+  privileged job, a GitHub source archive downloaded by a script, or `git` that
+  fetches or checks out, or an archive request, run from `actions/github-script`,
+  makes the analysis `incomplete` when its repository or ref is a variable with
+  no known value, a command's output, a step output, a script variable or an
+  expression. Literals, the run's own commit and ref, the pull request's base,
+  the repository's own name, new branch names and archives saved apart and
+  never opened stay `complete`. It is never a finding.
 
 ## Version 1.4.2 — 2026-12-04
 
