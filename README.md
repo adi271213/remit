@@ -110,7 +110,7 @@ covers inputs, outputs, code scanning and troubleshooting.
 | WF007 | A job's deployment environment is added, removed or changed |
 | WF008 | A matrix job pairs a runner with a different environment while the overall runner and environment sets stay the same |
 | WF009 | Third-party code newly runs in a job with write scopes, OIDC, secrets or an environment: an action or reusable workflow from another repository, a Docker action (`uses: docker://`), or a job's `container:` or `services.*.image` |
-| WF010 | A `pull_request_target`, `workflow_run` or `issue_comment` job newly checks out, fetches or downloads pull request content (the "pwn request"), or keeps doing so after its approval gate is removed or its comment gate starts accepting someone new |
+| WF010 | A `pull_request_target`, `workflow_run` or `issue_comment` job newly checks out, fetches or downloads pull request content (the "pwn request"), or keeps doing so after its approval gate is removed or its comment gate starts accepting someone new. A checkout that sets `allow-unsafe-pr-checkout: true` says so |
 | WF011 | An approval-gated privileged job checks out a pull request reference that can change after approval: time-of-check to time-of-use |
 | WF012 | A job with write scopes, OIDC, secrets or an environment, or in a release workflow, newly restores files from the Actions cache, including caching an action turns on by default in a newer version |
 | WF013 | A checkout stops setting `persist-credentials: false` where the token can write or is a custom token |
@@ -146,6 +146,16 @@ Every run reports an **analysis** status and a **review** status:
 Review is `suggested` when there are findings, `none` when analysis is complete
 with no findings, and (in the Action) `unknown` when analysis is incomplete and
 nothing was found. Known findings are reported alongside incomplete or failed parts.
+
+WF010 and WF011 findings carry a `severity`. WF010 is `high` when the pull
+request's author can bring content into the privileged job without anyone's
+approval, and `low` when the job waits for a label, environment approval or
+checked comment command and then uses the approved, immutable commit. WF011 is
+`medium`. A job that brings pull request content in more than once gets one
+WF010, led by its most severe source. The Markdown summary and `remit audit`
+list high findings first, and SARIF reports them as `error`, `warning` and
+`note`. Severity orders findings; it never hides one. Other rules have no
+severity.
 
 **Findings never fail the step.** Only an `incomplete` or `error` analysis
 does, and only in the default `require-complete` mode; the template uses
@@ -198,7 +208,9 @@ default instead, pass it in:
   checked for whether it rules out pull request runs.
 - An approval gate is a job `if:` that requires a named label, an `OWNER`,
   `MEMBER` or `COLLABORATOR` author association, or a named user on every path
-  to true; a permission lookup in a step; or an environment. Negated checks are
+  to true; a permission lookup in a step; or an environment. A side of `||`
+  that only another event can take (`github.event_name == 'push' || …`) needs
+  no label. Negated checks are
   not gates. When a gate is removed, or a comment gate starts accepting someone
   new, an existing pull request checkout is reported again as WF010, with
   `gateRemoved` or `gateChanged`. Environment protection rules themselves are
@@ -223,7 +235,9 @@ default instead, pass it in:
   - a pull request number passed through `fromJSON()`, or a `format()` whose
     text can't be resolved;
   - pull request content given in an input to an action other than
-    `actions/checkout`, `actions/upload-artifact` and `actions/labeler`;
+    `actions/checkout`, `actions/upload-artifact` and `actions/labeler`. The
+    pull request's commit SHA as the whole value of an input that can't select
+    or run code, such as a test reporter's `commit:`, doesn't count;
   - a script that uses it with `eval`, a command whose name comes from a
     command substitution (`$(printf git) checkout …`), or `${!name}`. A
     substitution that only builds an argument or a value does not count;

@@ -59,7 +59,7 @@ REMOTE_URL = re.compile(r"\bremote\s+(?:add|set-url)\s+(?:-\S+\s+)*([A-Za-z0-9_.
 # Package installs that fetch code from a Git URL or a GitHub archive.
 PACKAGE_INSTALL = re.compile(r"\b(?:pip3?|pipx|uv\s+pip|poetry|npm|pnpm|yarn|bun|gem|go|cargo)\s+"
                              r"(?:install|i|add|get)\b", re.IGNORECASE)
-CODE_URL = re.compile(r"git\+|github:|github\.com|\.git\b|tarball|zipball|/archive/", re.IGNORECASE)
+CODE_URL = re.compile(r"git\+|github:|github\.com|\.git\b|tarball|zipball|/archive/|codeload\.", re.IGNORECASE)
 # Writing a download or a pull request diff to a file, and commands that apply or unpack one.
 OUTPUT_FILE = re.compile(r"(?:(?<![<>&0-9])>|\btee\s+(?:-a\s+)?|\s-o\s*|\s--output[=\s]|\s-O\s+)\s*"
                          r"[\"']?([A-Za-z0-9_./${}-]+)", re.IGNORECASE)
@@ -95,7 +95,8 @@ def script_checkout(line: str, subcommands=None) -> bool:
 # Downloads count only when they fetch an archive or patch, or feed one to an unpacker:
 # a curl of the pull request API for its labels or title is metadata, not content.
 DOWNLOAD = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
-ARCHIVE = re.compile(r"tarball|zipball|/archive/|\.(?:tar(?:\.gz)?|tgz|zip|diff|patch)\b"
+# codeload.github.com serves only source archives (/zip/REF, /tar.gz/REF, /legacy.zip/REF).
+ARCHIVE = re.compile(r"tarball|zipball|/archive/|codeload\.github|\.(?:tar(?:\.gz)?|tgz|zip|diff|patch)\b"
                      r"|\|\s*(?:tar|unzip|git\s+apply|git\s+am|patch|sh|bash)\b", re.IGNORECASE)
 # Steps that check who wrote a comment command.
 PERMISSION_LOOKUP = re.compile(r"getCollaboratorPermissionLevel|collaborators/[^\s'\"]+/permission|checkCollaborator",
@@ -342,6 +343,14 @@ JS_IMMUTABLE = re.compile(r"payload\s*\.\s*(?:pull_request\s*\.\s*head\s*\.\s*sh
                           re.IGNORECASE)
 JS_MUTABLE = re.compile(r"payload\s*\.\s*(?:pull_request\s*\.\s*head\s*\.\s*ref|workflow_run\s*\.\s*head_branch)",
                         re.IGNORECASE)
+# git run from a github-script script: exec.exec('git', [...]), execSync('git ...'), spawn('git', ...).
+JS_GIT_CALL = re.compile(r"""\b(?:exec(?:Sync|File(?:Sync)?)?|spawn(?:Sync)?|getExecOutput)\s*(\()\s*[`'"]git\b""")
+JS_GIT_FETCH = re.compile(r"""[\s`'"\[,](?:fetch|pull|checkout|switch|reset|clone|worktree)\b""")
+# The pull request's commit, branch or ref read anywhere in the script.
+JS_HEAD = re.compile(r"pull_request\s*\.\s*head\s*\.\s*(?:sha|ref)\b|workflow_run\s*\.\s*head_(?:sha|branch)\b"
+                     r"|\bhead_ref\b|\bpull/", re.IGNORECASE)
+MAX_JS_CALL = 4000
+MAX_JS_GIT_CALLS = 64  # each call is scanned up to MAX_JS_CALL characters
 # The regular expressions below are applied to repository-controlled text, so each scan is
 # linear in its input: an attacker's pull request can make a line as long as a workflow file.
 ENV_REF = re.compile(r"\benv\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)")
@@ -630,6 +639,9 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
         if archive and JS_PULL_REQUEST.search(script):
             mutable = bool(JS_MUTABLE.search(script)) or not JS_IMMUTABLE.search(script)
             return "script", "github.rest.repos." + archive.group(0).rstrip("( "), mutable
+        git = _js_git_fetch(script, ctx)
+        if git:
+            return "script", git[0], git[1]
     run = step.get("run")
     if isinstance(run, str):
         lines = logical_lines(without_comments(without_data_heredocs(run)))
@@ -639,6 +651,53 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
             return "script", " ".join(fetching.split()), True
         step_env = " ".join(_strings(step.get("env")))
         return _script_fetch(lines, subcommands, ctx, step_env)
+    return None
+
+
+def _js_call(script: str, start: int, end: int) -> str:
+    """The call starting at start, up to the parenthesis that closes its argument list (opened
+    at end - 1), at most MAX_JS_CALL characters."""
+    depth, quote = 1, None
+    for index in range(end, min(len(script), end + MAX_JS_CALL)):
+        char = script[index]
+        if quote:
+            if char == quote and script[index - 1] != "\\":
+                quote = None
+        elif char in "'\"`":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if not depth:
+                return script[start:index + 1]
+    return script[start:end + MAX_JS_CALL]
+
+
+def _js_git_fetch(script: str, ctx: Context) -> tuple[str, bool] | None:
+    """(the call, mutable) when a github-script script runs git to fetch or check out pull
+    request content: a pull/ ref or the pull request's commit or branch in the call, or read
+    elsewhere in the same script (a variable this does not follow counts as pull request
+    content)."""
+    for count, match in enumerate(JS_GIT_CALL.finditer(script)):
+        if count == MAX_JS_GIT_CALLS:
+            break
+        call = _js_call(script, match.start(), match.start(1) + 1)
+        if not JS_GIT_FETCH.search(call, match.end() - match.start()):
+            continue
+        shown = " ".join(call.split())
+        taint = taint_of(call, ctx)
+        if taint:
+            return _shown(shown, taint), taint.mutable
+        if PULL_REF.search(call) or JS_MUTABLE.search(call):
+            return shown, True
+        if JS_IMMUTABLE.search(call):
+            return shown, False
+        taint = taint_of(script, ctx)
+        if taint or JS_HEAD.search(script):
+            mutable = bool(PULL_REF.search(script) or JS_MUTABLE.search(script) or (taint and taint.mutable)) \
+                or not (JS_IMMUTABLE.search(script) or (taint and not taint.mutable))
+            return shown, mutable
     return None
 
 
@@ -660,7 +719,7 @@ def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
             return "artifact", " ".join(line.split()), False
         names = {name for name, _ in found}
         taint = None
-        if script_checkout(line, found) or (DOWNLOAD.search(line) and ARCHIVE.search(line)):
+        if script_checkout(line, found) or ((DOWNLOAD.search(line) or GH_API.search(line)) and ARCHIVE.search(line)):
             taint = taint_of(without_new_branch_names(line), local, shell=True)
         if taint is None and PACKAGE_INSTALL.search(line) and CODE_URL.search(line):
             taint = taint_of(line, local, shell=True)
@@ -680,7 +739,7 @@ def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
                 remotes[remote.group(1)] = url_taint
         diff = GH_PR_DIFF.search(line)
         source = Taint("gh pr diff", True) if diff else (
-            taint_of(line, local, shell=True) if DOWNLOAD.search(line) else None)
+            taint_of(line, local, shell=True) if DOWNLOAD.search(line) or GH_API.search(line) else None)
         if source is not None:
             for output in OUTPUT_FILE.finditer(line, diff.end() if diff else 0):
                 files[output.group(1).strip("\"'")] = source
