@@ -89,7 +89,7 @@ commits) to find the commit the PR branched from, which is what Remit compares
 against. It runs the Action pinned to a full commit SHA:
 
 ```yaml
-- uses: adi271213/remit@577cebc0f56ce3d8535e3f46cee60a1c816a0715 # v1.4.2
+- uses: adi271213/remit@2cb6fc8a135061ec3ec5759216d47720b223b775 # v1.4.3
   with:
     mode: advisory
 ```
