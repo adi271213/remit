@@ -241,7 +241,12 @@ default instead, pass it in:
   - a script that uses it with `eval`, a command whose name comes from a
     command substitution (`$(printf git) checkout …`), or `${!name}`. A
     substitution that only builds an argument or a value does not count;
-  - a `uses:`, `container:` or `services.*.image` chosen by an expression.
+  - a `uses:`, `container:` or `services.*.image` chosen by an expression;
+  - a GitHub source archive downloaded by a script, or `git` fetch or
+    checkout or an archive request from `actions/github-script`, whose
+    repository or ref is a value Remit can't see (a variable, a command's
+    output, a step output). Literals, the run's own commit, the pull
+    request's base and the repository's own name don't count.
 
   [docs/RULES.md](https://github.com/adi271213/remit/blob/main/docs/RULES.md)
   describes each case.
