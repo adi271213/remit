@@ -33,7 +33,8 @@
   the repository's own name, new branch names and archives saved apart and
   never opened stay `complete`. It is never a finding.
 
-Recorded runs: [CI on pull request #54](https://github.com/adi271213/remit/actions/runs/47525347106).
+Recorded runs: [CI on pull request #54](https://github.com/adi271213/remit/actions/runs/47525347106)
+and the [hosted contract](https://github.com/adi271213/remit/actions/runs/47529718670).
 
 ## Version 1.4.2 — 2026-12-04
 
