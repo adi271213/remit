@@ -494,28 +494,33 @@ def _download_places(walk: _Walk, step: dict, kind: str, selector: str, env: dic
                     if cwd is None:
                         return None
             continue
-        places = []
-        for words in commands:
-            program = words[0] if words else ""
-            if program == "gh" and words[1:3] == ["run", "download"]:
-                directory = next((words[i + 1] for i, w in enumerate(words[:-1]) if w in ("-D", "--dir")), None)
-                place = walk.normalize(directory, cwd, env) if directory else cwd
-                if place is None or not walk.apart(place):
-                    return None
-                places.append(place)
-            elif program in ("curl", "wget"):
-                output = next((words[i + 1] for i, w in enumerate(words[:-1])
-                               if w in ("-o", "--output", "-O", "--output-document")), None)
-                if output is None or "|" in line:
-                    return None
-                place = walk.normalize(output, cwd, env)
-                if place is None or not walk.apart(place, archive_file=True) and not walk.apart(
-                        place.rsplit("/", 1)[0] if "/" in place else ""):
-                    return None
-                places.append(place)
+        places, last, pieces = [], 0, _SEPARATORS.split(line)
+        for number, piece in enumerate(pieces):
+            for words in _commands(piece):
+                program = words[0] if words else ""
+                if program == "gh" and words[1:3] == ["run", "download"]:
+                    directory = next((words[i + 1] for i, w in enumerate(words[:-1]) if w in ("-D", "--dir")), None)
+                    place = walk.normalize(directory, cwd, env) if directory else cwd
+                    if place is None or not walk.apart(place):
+                        return None
+                    places.append(place)
+                    last = number
+                elif program in ("curl", "wget"):
+                    output = next((words[i + 1] for i, w in enumerate(words[:-1])
+                                   if w in ("-o", "--output", "-O", "--output-document")), None)
+                    if output is None or "|" in line:
+                        return None
+                    place = walk.normalize(output, cwd, env)
+                    if place is None or not walk.apart(place, archive_file=True) and not walk.apart(
+                            place.rsplit("/", 1)[0] if "/" in place else ""):
+                        return None
+                    places.append(place)
+                    last = number
         if not places:
             return None
-        return places, lines[index + 1:], cwd
+        # Commands after the download on the same line (&& unzip pr.zip && ./build.sh) run next.
+        after = [piece for piece in pieces[last + 1:] if piece.strip()]
+        return places, after + lines[index + 1:], cwd
     return None
 
 
