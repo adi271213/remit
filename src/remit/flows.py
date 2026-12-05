@@ -94,7 +94,9 @@ def script_checkout(line: str, subcommands=None) -> bool:
 
 # Downloads count only when they fetch an archive or patch, or feed one to an unpacker:
 # a curl of the pull request API for its labels or title is metadata, not content.
-DOWNLOAD = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
+# curl and wget, and the downloads a one-line script makes (python -c, node -e, PowerShell).
+DOWNLOAD = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|urlretrieve|urlopen"
+                      r"|requests\s*\.\s*get|https?['\"`)\s]*\.\s*get|fetch\s*\()", re.IGNORECASE)
 # codeload.github.com serves only source archives (/zip/REF, /tar.gz/REF, /legacy.zip/REF).
 ARCHIVE = re.compile(r"tarball|zipball|/archive/|codeload\.github|\.(?:tar(?:\.gz)?|tgz|zip|diff|patch)\b"
                      r"|\|\s*(?:tar|unzip|git\s+apply|git\s+am|patch|sh|bash)\b", re.IGNORECASE)
@@ -343,14 +345,41 @@ JS_IMMUTABLE = re.compile(r"payload\s*\.\s*(?:pull_request\s*\.\s*head\s*\.\s*sh
                           re.IGNORECASE)
 JS_MUTABLE = re.compile(r"payload\s*\.\s*(?:pull_request\s*\.\s*head\s*\.\s*ref|workflow_run\s*\.\s*head_branch)",
                         re.IGNORECASE)
-# git run from a github-script script: exec.exec('git', [...]), execSync('git ...'), spawn('git', ...).
-JS_GIT_CALL = re.compile(r"""\b(?:exec(?:Sync|File(?:Sync)?)?|spawn(?:Sync)?|getExecOutput)\s*(\()\s*[`'"]git\b""")
+# A command run from a github-script script: exec.exec('git', [...]), execSync('git ...'),
+# spawn('bash', ['-c', 'git ...']).
+JS_EXEC_CALL = re.compile(r"""\b(?:exec(?:Sync|File(?:Sync)?)?|spawn(?:Sync)?|getExecOutput)\s*(\()""")
+JS_GIT = re.compile(r"(?<![\w./-])git\b")
 JS_GIT_FETCH = re.compile(r"""[\s`'"\[,](?:fetch|pull|checkout|switch|reset|clone|worktree)\b""")
+JS_GH_CHECKOUT = re.compile(r"""(?<![\w./-])gh[\s`'",\[\]]+pr[\s`'",\[\]]+checkout\b""")
+# A source archive of a repository, requested by URL from a script (fetch, https.get, github.request).
+JS_ARCHIVE_URL = re.compile(r"/(?:zipball|tarball)\b|codeload\.github|/archive/", re.IGNORECASE)
+# An environment variable read in a script: process.env.NAME or process.env['NAME'].
+JS_ENV = re.compile(r"""process\s*\.\s*env\s*(?:\.\s*|\[\s*['"`])([A-Za-z_][A-Za-z0-9_]*)""")
 # The pull request's commit, branch or ref read anywhere in the script.
 JS_HEAD = re.compile(r"pull_request\s*\.\s*head\s*\.\s*(?:sha|ref)\b|workflow_run\s*\.\s*head_(?:sha|branch)\b"
                      r"|\bhead_ref\b|\bpull/", re.IGNORECASE)
 MAX_JS_CALL = 4000
-MAX_JS_GIT_CALLS = 64  # each call is scanned up to MAX_JS_CALL characters
+MAX_JS_CALLS = 256  # each call is scanned up to MAX_JS_CALL characters
+# A GitHub source archive, by URL or REST endpoint: zipball, tarball, codeload.github.com or
+# github.com/OWNER/REPO/archive/. Not a file merely named tarball.tgz.
+GITHUB_ARCHIVE = re.compile(r"/(?:zipball|tarball)(?=[/?#\s'\"`)]|$)|codeload\.github\.com/"
+                            r"|github\.com/[^/\s'\"`]+/[^/\s'\"`]+/archive/", re.IGNORECASE)
+# What a github-script script reads that never comes from the pull request: the run's own commit
+# and ref, this repository's names, and the pull request's base.
+JS_FIXED = re.compile(r"\b(?:github\s*\.\s*)?context\s*\.\s*(?:sha|ref|repo(?:\s*\.\s*(?:owner|repo))?"
+                      r"|payload\s*\.\s*(?:pull_request\s*\.\s*base\s*\.\s*(?:sha|ref)"
+                      r"|repository\s*\.\s*(?:default_branch|full_name|name|owner\s*\.\s*login)))\b")
+# A branch that git checkout -b / switch -c creates is named, not fetched: the name is dropped.
+JS_NEW_BRANCH = re.compile(
+    r"""(?:(['"`])(?:-b|-B|--orphan)\1\s*,\s*|(?<![\w-])(?:-b|-B|--orphan)\s+"""
+    r"""|(['"`])switch\2\s*,\s*(['"`])(?:-c|-C|--create|--force-create)\3\s*,\s*"""
+    r"""|\bswitch\s+(?:-c|-C|--create|--force-create)\s+)"""
+    r"""(?:'[^'\n]*'|"[^"\n]*"|`[^`\n]*`|\$\{[^}\n]*\}|[\w$.]+)""")
+# A value joined to the end of a string with +: a literal or a name, property or call chain.
+JS_JOINED = re.compile(r"\s*\+\s*(?:'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"|`[^`]*`"
+                       r"|[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*|\[[^\]\n]*\]|\([^()\n]*\))*)")
+JS_CODE_LEFT = re.compile(r"(?<![\w$.?])[A-Za-z_$][\w$]*\s*:(?!:)|\.\.\.|\b(?:true|false|null|undefined|await"
+                          r"|String|Number)\b")
 # The regular expressions below are applied to repository-controlled text, so each scan is
 # linear in its input: an attacker's pull request can make a line as long as a workflow file.
 ENV_REF = re.compile(r"\benv\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)")
@@ -534,6 +563,14 @@ def _context_taint(parts: tuple, ctx: Context) -> Taint | None:
 TRUSTED_EXPRESSIONS = frozenset({"github.sha", "github.ref", "github.ref_name", "github.base_ref",
                                  "github.event.repository.default_branch",
                                  "github.event.pull_request.base.sha", "github.event.pull_request.base.ref"})
+# Expressions and default variables that a source archive's URL or a git command can be built
+# from without naming anything the pull request controls. A step can't change GITHUB_*
+# variables: GitHub ignores $GITHUB_ENV writes to them.
+FIXED_EXPRESSIONS = TRUSTED_EXPRESSIONS | {"github.repository", "github.repository_owner", "github.server_url",
+                                           "github.api_url", "github.event.repository.full_name",
+                                           "github.event.repository.name", "github.event.repository.owner.login"}
+FIXED_VARIABLES = frozenset({"GITHUB_REPOSITORY", "GITHUB_REPOSITORY_OWNER", "GITHUB_SHA", "GITHUB_REF",
+                             "GITHUB_REF_NAME", "GITHUB_BASE_REF", "GITHUB_SERVER_URL", "GITHUB_API_URL"})
 
 
 # One $NAME or ${NAME} reference at the start of the text after a dollar sign.
@@ -635,10 +672,14 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
         script = options["script"]
         if JS_ARTIFACT_DOWNLOAD.search(script) and "workflow_run" in script:
             return "artifact", "github.rest.actions.downloadArtifact", False
+        taint = _js_taint(script, ctx)
         archive = JS_ARCHIVE_DOWNLOAD.search(script)
-        if archive and JS_PULL_REQUEST.search(script):
-            mutable = bool(JS_MUTABLE.search(script)) or not JS_IMMUTABLE.search(script)
-            return "script", "github.rest.repos." + archive.group(0).rstrip("( "), mutable
+        if archive and (taint or JS_PULL_REQUEST.search(script)):
+            return "script", "github.rest.repos." + archive.group(0).rstrip("( "), _js_mutable(script, taint)
+        url = JS_ARCHIVE_URL.search(script)
+        if url and (taint or JS_HEAD.search(script)):
+            line = script[script.rfind("\n", 0, url.start()) + 1:].split("\n", 1)[0]
+            return "script", " ".join(line.split())[:200], _js_mutable(script, taint)
         git = _js_git_fetch(script, ctx)
         if git:
             return "script", git[0], git[1]
@@ -674,31 +715,219 @@ def _js_call(script: str, start: int, end: int) -> str:
     return script[start:end + MAX_JS_CALL]
 
 
+def _js_taint(text: str, ctx: Context) -> Taint | None:
+    """taint_of for script text, also following process.env.NAME to the step's environment."""
+    return _combine([taint_of(text, ctx)] + [ctx.env.get(m.group(1)) for m in JS_ENV.finditer(text)])
+
+
+def _js_mutable(script: str, taint: Taint | None) -> bool:
+    """Whether the pull request content a script reads can move: anything but its commit SHA."""
+    return bool(PULL_REF.search(script) or JS_MUTABLE.search(script) or (taint and taint.mutable)) \
+        or not (JS_IMMUTABLE.search(script) or (taint and not taint.mutable))
+
+
 def _js_git_fetch(script: str, ctx: Context) -> tuple[str, bool] | None:
-    """(the call, mutable) when a github-script script runs git to fetch or check out pull
-    request content: a pull/ ref or the pull request's commit or branch in the call, or read
-    elsewhere in the same script (a variable this does not follow counts as pull request
-    content)."""
-    for count, match in enumerate(JS_GIT_CALL.finditer(script)):
-        if count == MAX_JS_GIT_CALLS:
+    """(the call, mutable) when a github-script script runs git, directly or through a shell,
+    to fetch or check out pull request content: a pull/ ref or the pull request's commit or
+    branch in the call, or read elsewhere in the same script (a variable this does not follow
+    counts as pull request content). gh pr checkout always does."""
+    for count, match in enumerate(JS_EXEC_CALL.finditer(script)):
+        if count == MAX_JS_CALLS:
             break
-        call = _js_call(script, match.start(), match.start(1) + 1)
-        if not JS_GIT_FETCH.search(call, match.end() - match.start()):
-            continue
+        call = _js_call(script, match.start(), match.end())
         shown = " ".join(call.split())
-        taint = taint_of(call, ctx)
+        if JS_GH_CHECKOUT.search(call):
+            return shown, True
+        git = JS_GIT.search(call, match.end() - match.start())
+        if not git or not JS_GIT_FETCH.search(call, git.end()):
+            continue
+        taint = _js_taint(call, ctx)
         if taint:
             return _shown(shown, taint), taint.mutable
         if PULL_REF.search(call) or JS_MUTABLE.search(call):
             return shown, True
         if JS_IMMUTABLE.search(call):
             return shown, False
-        taint = taint_of(script, ctx)
+        taint = _js_taint(script, ctx)
         if taint or JS_HEAD.search(script):
-            mutable = bool(PULL_REF.search(script) or JS_MUTABLE.search(script) or (taint and taint.mutable)) \
-                or not (JS_IMMUTABLE.search(script) or (taint and not taint.mutable))
-            return shown, mutable
+            return shown, _js_mutable(script, taint)
     return None
+
+
+def unseen_fetch(step: dict, ctx: Context) -> tuple[str, str] | None:
+    """(why, the download line) when a step that brings no pull request content in by what this
+    analysis can see still fetches code by a repository or ref it can't see: a GitHub source
+    archive downloaded by a script, or git or an archive request run from a github-script script,
+    built from a variable, a command's output or an expression that isn't a fixed value. In a
+    privileged job that makes the analysis incomplete; it is never a finding."""
+    uses = step.get("uses").casefold() if isinstance(step.get("uses"), str) else ""
+    options = step.get("with") if isinstance(step.get("with"), dict) else {}
+    if uses.startswith("actions/github-script@") and isinstance(options.get("script"), str):
+        found = _js_unseen(options["script"], ctx)
+        return (f"A github-script script {found[0]} ({found[1]}) naming a repository or ref this analysis "
+                "can't see, so whether it brings in pull request content can't be told.", "") if found else None
+    run = step.get("run")
+    if not isinstance(run, str):
+        return None
+    local = ctx.copy()
+    for line in logical_lines(without_comments(without_data_heredocs(run))):
+        for name, value in shell_assignments(line):
+            effect = (taint_of(line, local, shell=True) or UNRESOLVED) if value is None \
+                else _effect(value, local, shell=True)
+            local.set_variable(name, effect)
+        if not (DOWNLOAD.search(line) or GH_API.search(line)) or not GITHUB_ARCHIVE.search(line):
+            continue
+        for word in _words(line):
+            if GITHUB_ARCHIVE.search(word) and not _fixed(word, local.known):
+                shown = " ".join(line.split())
+                return (f"A script downloads a source archive ({shown[:200]}) naming a repository or ref this "
+                        "analysis can't see, so whether it brings in pull request content can't be told.", shown)
+    return None
+
+
+def _words(line: str) -> list[str]:
+    """The line split at spaces, quotes and shell operators, each ${{ }} expression kept whole."""
+    expressions, parts, position = [], [], 0
+    for start, end in expression_spans(line):
+        parts.append(line[position:start] + f"__remit_expression_{len(expressions)}__")
+        expressions.append(line[start:end])
+        position = end
+    parts.append(line[position:])
+    return [re.sub(r"__remit_expression_(\d+)__", lambda m: expressions[int(m.group(1))], word)
+            for word in re.split(r"[\s'\"<>|;&()]+", "".join(parts)) if word]
+
+
+def _fixed(text: str, known) -> bool:
+    """True when a shell word is a literal or built only from fixed expressions and variables
+    that hold a known value."""
+    parts, position = [], 0
+    for start, end in expression_spans(text):
+        if " ".join(text[start + 3:end - 2].split()).casefold() not in FIXED_EXPRESSIONS:
+            return False
+        parts.append(text[position:start])
+        position = end
+    parts.append(text[position:])
+    rest = "x".join(parts)
+    return "${{" not in rest and known_value(rest, shell=True, known=set(known) | FIXED_VARIABLES)
+
+
+def _js_unseen(script: str, ctx: Context) -> tuple[str, str] | None:
+    """(what it does, the call) for git that fetches or checks out, an archive download or an
+    archive URL in a github-script script whose repository or ref isn't a fixed value."""
+    for count, match in enumerate(JS_EXEC_CALL.finditer(script)):
+        if count == MAX_JS_CALLS:
+            break
+        call = _js_call(script, match.start(), match.end())
+        git = JS_GIT.search(call, match.end() - match.start())
+        if not git or not JS_GIT_FETCH.search(call, git.end()):
+            continue
+        command = ", ".join(arg for arg in _js_args(call)[:2] if not arg.startswith("{"))
+        if not _js_fixed(JS_NEW_BRANCH.sub("", command), ctx):
+            return "runs git", " ".join(call.split())[:200]
+    for count, match in enumerate(JS_ARCHIVE_DOWNLOAD.finditer(script)):
+        if count == MAX_JS_CALLS:
+            break
+        call = _js_call(script, match.start(), match.end())
+        if not _js_fixed(", ".join(_js_args(call)), ctx):
+            return "downloads a source archive", " ".join(call.split())[:200]
+    for count, (start, end, _) in enumerate(literal for literal in _js_literals(script)
+                                            if JS_ARCHIVE_URL.search(script, literal[0], literal[1])):
+        if count == MAX_JS_CALLS:
+            break
+        # The URL, what is joined to it with +, and the parameters of a route such as
+        # github.request('GET /repos/{owner}/{repo}/zipball/{ref}', {...}).
+        url, position, limit = [script[start:end]], end, min(len(script), end + MAX_JS_CALL)
+        while (joined := JS_JOINED.match(script, position, limit)) and joined.end() > position:
+            url.append(joined.group(0))
+            position = joined.end()
+        paren = start - 1
+        while paren >= 0 and script[paren].isspace():
+            paren -= 1
+        if paren >= 0 and script[paren] == "(" and re.search(r"(?<!\$)\{\w+\}", script[start:end]):
+            url += _js_args(_js_call(script, paren, paren + 1))[1:]
+        if not _js_fixed(", ".join(url), ctx):
+            return "requests a source archive", " ".join(script[start:position].split())[:200]
+    return None
+
+
+def _js_literals(text: str) -> list[tuple[int, int, list[str]]]:
+    """(start, end, interpolations) for each string and template literal in text, read once from
+    left to right; the interpolations are the ${...} parts of a template literal."""
+    found, index, size = [], 0, len(text)
+    while index < size:
+        char = text[index]
+        if char in "'\"":
+            end = index + 1
+            while end < size and text[end] not in (char, "\n"):
+                end += 2 if text[end] == "\\" else 1
+            found.append((index, min(end + 1, size), []))
+            index = end + 1
+        elif char == "`":
+            end, parts = index + 1, []
+            while end < size and text[end] != "`":
+                if text[end] == "\\":
+                    end += 2
+                elif text.startswith("${", end):
+                    depth, inner = 1, end + 2
+                    while inner < size and depth:
+                        depth += {"{": 1, "}": -1}.get(text[inner], 0)
+                        inner += 1
+                    parts.append(text[end + 2:inner - 1])
+                    end = inner
+                else:
+                    end += 1
+            found.append((index, min(end + 1, size), parts))
+            index = end + 1
+        else:
+            index += 1
+    return found
+
+
+def _js_args(call: str) -> list[str]:
+    """The top-level arguments of a call's text, name(...)."""
+    inner = call[call.find("(") + 1:]
+    inner = inner[:-1] if inner.endswith(")") else inner
+    args, depth, quote, start = [], 0, None, 0
+    for index, char in enumerate(inner):
+        if quote:
+            if char == quote and inner[index - 1] != "\\":
+                quote = None
+        elif char in "'\"`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            args.append(inner[start:index].strip())
+            start = index + 1
+    args.append(inner[start:].strip())
+    return [arg for arg in args if arg]
+
+
+def _js_fixed(text: str, ctx: Context) -> bool:
+    """True when script text uses only literals, fixed expressions, the fixed values JS_FIXED
+    names and environment variables that hold a known value: no other name, call or ${...}."""
+    parts, position = [], 0
+    for start, end in expression_spans(text):
+        if " ".join(text[start + 3:end - 2].split()).casefold() not in FIXED_EXPRESSIONS:
+            return False
+        parts.append(text[position:start] + "0")
+        position = end
+    parts.append(text[position:])
+    text = "".join(parts)
+    if "${{" in text:
+        return False
+    known = set(ctx.known) | FIXED_VARIABLES
+    text = JS_ENV.sub(lambda m: " " if m.group(1) in known else m.group(0), text)
+    code, position = [], 0
+    for start, end, interpolations in _js_literals(text):
+        code.append(text[position:start])
+        code.extend(interpolations)
+        position = end
+    code.append(text[position:])
+    rest = JS_CODE_LEFT.sub(" ", JS_FIXED.sub(" ", " ".join(code)))
+    return not re.search(r"[A-Za-z_$]", rest)
 
 
 def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
@@ -1142,6 +1371,10 @@ class LocalCode:
             _apply_env(step_ctx, step.get("env"), ctx)
             found = fetch_of(step, step_ctx)
             reason = step_unresolved(step) or (None if found else step_unresolved_in(step, step_ctx))
+            if not reason and not found and (unseen := unseen_fetch(step, step_ctx)):
+                # As for a pull request download: one saved apart and never opened is data.
+                if not (job_steps and stays_data(steps, index, "script", unseen[1], self._env)):
+                    reason = unseen[0]
             if reason:
                 line = _key(node, "uses")[0] or _key(node, "run")[0]
                 codes.append(Unresolved(reason, f"{file}|{_digest(step)}", file, line))
