@@ -202,7 +202,9 @@ request author controls. WF010 is reported when such a job newly:
   commands on the line. The name is recognised only when every option before
   it is one Remit knows takes no value; otherwise (`--pathspec-from-file -b X`,
   `-bc X`, a brace expansion such as `{a,X}`) nothing is ignored;
-- downloads an archive or patch of it (`curl`, `wget` or `gh api` naming a pull
+- downloads an archive or patch of it (`curl`, `wget`, `gh api`, PowerShell's
+  `Invoke-WebRequest`/`iwr`, or a one-line script calling `urlretrieve`,
+  `urlopen`, `requests.get`, `https.get` or `fetch`, naming a pull
   request expression, fetching a tarball, zipball, `/archive/`, a
   `codeload.github.com` archive, `.diff` or `.patch`, or piping into `tar`,
   `unzip`, `git apply`, `patch` or a shell). A download of pull request
@@ -211,10 +213,15 @@ request author controls. WF010 is reported when such a job newly:
   nothing extracts or runs it, including later commands on the same line
   (`curl -o pr.zip … && unzip pr.zip && ./build.sh` is reported);
 - runs `git` from an `actions/github-script` script (`exec.exec('git', […])`,
-  `getExecOutput`, `execSync`, `execFile` or `spawn`) to fetch, pull, check out,
+  `getExecOutput`, `execSync`, `execFile` or `spawn`, directly or through a
+  shell such as `exec.exec('bash', ['-c', 'git fetch …'])`) to fetch, pull, check out,
   switch, reset, clone or add a worktree of a `pull/` ref or the pull request's
   commit or branch: in the call itself, or read anywhere in the same script
-  (`context.payload.pull_request.head.sha`, `head_ref`, a `${{ }}` expression).
+  (`context.payload.pull_request.head.sha`, `head_ref`, a `${{ }}` expression,
+  or `process.env.NAME` when the step's `env:` gives `NAME` a pull request
+  value). `gh pr checkout` run this way is always reported, and so is a
+  zipball, tarball, `/archive/` or `codeload.github.com` URL in a script that
+  reads the pull request's commit or branch.
   The script's own variables are not followed, so a pull request value read
   anywhere in it counts;
 - downloads artifacts from the triggering run (`actions/download-artifact` with a
@@ -369,7 +376,20 @@ runs can't be followed:
   comes from a command substitution (`$(printf git) checkout …`, or backticks),
   or an indirect expansion (`${!name}`). A substitution that only builds an
   argument or a value (`git commit -m "$(…)"`, `files=$(gh api …)`) does not
-  count. With an indirect expansion, any variable that holds pull request content counts.
+  count. With an indirect expansion, any variable that holds pull request content counts;
+- a GitHub source archive (a `zipball` or `tarball` endpoint,
+  `codeload.github.com` or `github.com/OWNER/REPO/archive/`) downloaded by a
+  script, or `git` that fetches, pulls, checks out, switches, resets, clones or
+  adds a worktree, or an archive request, run from an `actions/github-script`
+  script, when its repository or ref is a value Remit can't see: a variable
+  with no known value, a command's output, a step output, a script variable
+  or an expression. A literal, the run's own commit and ref (`github.sha`,
+  `$GITHUB_SHA`, `context.sha`), the pull request's base, this repository's
+  name (`github.repository`, `{owner}/{repo}`, `context.repo`) and a variable
+  set to one of these stay `complete`; so do a new branch name
+  (`checkout -b`, `switch -c`) and an archive saved apart that nothing opens.
+  An unknown ref in other `git` commands and in `actions/checkout` is not
+  covered.
 
 Steps unchanged from the base are not reported again. Other string manipulation
 inside a script, and files passed between jobs, are still not traced.
