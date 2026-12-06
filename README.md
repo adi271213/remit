@@ -294,6 +294,39 @@ analysed, and with `--fail-on-findings`, 1 when the audit found something. The
 [setup guide](https://github.com/adi271213/remit/blob/main/SETUP.md#scheduled-audit)
 has a weekly scheduled audit workflow.
 
+## Verify a release
+
+Each release is built twice from the tagged commit, and each copy can be checked
+on its own.
+
+**PyPI.** `publish.yml` uploads through trusted publishing, so every file on
+PyPI carries a provenance attestation from this repository. Check it with
+`pypi-attestations` (`pip install pypi-attestations`):
+
+```sh
+pypi-attestations verify pypi --repository https://github.com/adi271213/remit \
+  pypi:remit_actions-1.4.3-py3-none-any.whl
+```
+
+**GitHub release.** When a release is published, `release-signing.yml` builds
+the wheel and sdist again, signs them and GitHub's source archives with
+Sigstore, and attaches a `.sigstore.json` bundle for each. Check one with
+`sigstore` (`pip install sigstore`):
+
+```sh
+VERSION=1.4.3
+gh release download "v$VERSION" --repo adi271213/remit --pattern "remit_actions-$VERSION-py3-none-any.whl*"
+sigstore verify github "remit_actions-$VERSION-py3-none-any.whl" \
+  --bundle "remit_actions-$VERSION-py3-none-any.whl.sigstore.json" \
+  --cert-identity "https://github.com/adi271213/remit/.github/workflows/release-signing.yml@refs/tags/v$VERSION" \
+  --repository adi271213/remit --ref "refs/tags/v$VERSION" --trigger release
+```
+
+The same command checks the sdist and the `v$VERSION.tar.gz` and `.zip`
+archives. It fails if the file was changed, or was signed by another workflow,
+tag or repository. The PyPI and release wheels hold the same files, but their
+hashes differ because each build records its own file times.
+
 ## Status
 
 Rule IDs, Action inputs and outputs, and the JSON report format stay compatible
