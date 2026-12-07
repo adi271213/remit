@@ -147,9 +147,13 @@ class Semantics(unittest.TestCase):
         result = self.scan(head)
         self.assertEqual(result["findings"][0]["before"], {"packages": "none"})
 
-    def test_read_increase_is_recorded(self):
+    def test_ordinary_read_increase_is_quiet(self):
         result = self.scan(BASE.replace("permissions: {}", "permissions: {issues: read}"))
-        self.assertEqual(result["findings"][0]["after"], {"issues": "read"})
+        self.assertEqual(result["findings"], [])
+
+    def test_sensitive_read_increase_is_recorded(self):
+        result = self.scan(BASE.replace("permissions: {}", "permissions: {security-events: read}"))
+        self.assertEqual(result["findings"][0]["after"], {"security-events": "read"})
 
     def test_read_all_does_not_enable_oidc(self):
         self.assertEqual(permissions("read-all")["id-token"], "none")

@@ -8,7 +8,8 @@ import yaml
 from .report import by_severity
 from .sources import MAX_FILE, Oversized, Snapshot
 from .contexts import compare_contexts
-from .conditions import excludes_events, excludes_untrusted_runs, merged_only
+from .conditions import (FORK_TRIGGERS, PAYLOADS, excludes_events, excludes_fork_runs, excludes_untrusted_runs,
+                         merged_only)
 from .checkouts import Checkout, weakened
 from .flows import PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, gate, gate_principals
 from .expressions import IDENTIFIER
@@ -35,6 +36,10 @@ TOKEN = re.compile(IDENTIFIER)
 # GitHub's "restricted" default, the narrowest default a repository or organization
 # can configure. Explicit permissions at or below it can never exceed the real default.
 MINIMUM_DEFAULT = {**{scope: "none" for scope in SCOPES}, "contents": "read", "packages": "read"}
+# Read scopes worth a WF001: they show what the repository's readers cannot see (code scanning
+# and Dependabot alerts) or spend a metered service (GitHub Models). Other read scopes show what
+# anyone who can read the repository already sees, so gaining one is not reported.
+SENSITIVE_READS = frozenset({"security-events", "vulnerability-alerts", "models"})
 LIMITATIONS = [
     "Compares supported configured capabilities, not actual runtime access or PR safety.",
     "Does not inspect executed scripts, remote actions/workflows, cloud trust, or environment guards.",
@@ -362,6 +367,54 @@ def _scope(doc, job, defaults):
     return defaults
 
 
+def _record_removed(removed, path, before, after, defaults):
+    """Add (file, job, permissions) for each job of before that after no longer has: all of its
+    access is lost."""
+    for name, job in sorted((before.get("jobs") or {}).items()):
+        if name in (after.get("jobs") or {}) or not isinstance(job, dict):
+            continue
+        try:
+            value = _scope(before, job, defaults)
+        except ValueError:
+            continue
+        if value is not None:
+            removed.append((path, name, value))
+
+
+def _describe_moves(new_grants, lost):
+    """Reword a new job's WF001 when a job that loses the same access in this change had it.
+
+    A workflow split usually moves a privileged job into a new file, leaving the old job
+    unprivileged or removing it: the access is not new, and the reviewer should compare the
+    two jobs rather than treat it as an addition. A job of the same name is preferred, then one
+    that no same-named new job claims, then the one in the most similarly named file.
+    """
+    names = {grant[2] for grant in new_grants}
+    for item, path, name, scope, level, capability in new_grants:
+        holders = [(file, job) for file, job, value in lost
+                   if LEVELS[value.get(scope, "none")] >= LEVELS[level]]
+        if not holders:
+            continue
+        file, job = min(holders, key=lambda holder: (
+            holder[1] != name, holder[1] in names, -_shared_prefix(holder[0], path), holder))
+        where = "" if file == path else f" in {file}"
+        item["movedFrom"] = {"file": file, "job": job}
+        item["message"] = (f"Job {name} is new and configured to {capability}, which job {job}{where} loses in this "
+                           "change: the access looks moved, not added. Compare the two jobs. Runtime access is not "
+                           "verified.")
+
+
+def _shared_prefix(first: str, second: str) -> int:
+    """Length of the common start of two file names: pr-labeler.yml and pr-labeler-apply.yml."""
+    first, second = first.rsplit("/", 1)[-1], second.rsplit("/", 1)[-1]
+    count = 0
+    for a, b in zip(first, second):
+        if a != b:
+            break
+        count += 1
+    return count
+
+
 def _uses_default(document: dict, defaults) -> bool:
     """True when some job in the workflow already runs with the inherited default permissions."""
     for job in (document.get("jobs") or {}).values():
@@ -527,6 +580,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
         if workflow is not None and workflow != path:
             item["workflow"] = workflow  # the finding sits in a local action or reusable workflow
         report["findings"].append(item)
+        return item
 
     for side, snapshot in (("base", base), ("head", head)):
         for path, reason in sorted(snapshot.errors.items()):
@@ -585,6 +639,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             return False
         return any(base_local.text(dep) != head_local.text(dep) for dep in paths)
 
+    # Jobs that lose access in this change (removed, or with narrower permissions), with what
+    # they had, and the WF001 findings of new jobs: a split that moves a job's access into a new
+    # file says so.
+    removed_grants, new_grants = [], []
     for path in sorted(head.files):
         # A renamed workflow is compared with its old self: quiet unless the local code it
         # reaches changed.
@@ -620,6 +678,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             name not in after["jobs"] and isinstance(job, dict) and "permissions" in job
             for name, job in before["jobs"].items()
         )
+        _record_removed(removed_grants, base_path, before, after, defaults)
         # Whole-workflow walks: jobs in dependency order, so needs outputs carry across.
         workflow_flows = {
             side: local.workflow(path, documents[side], nodes[side].root if nodes[side] else None)
@@ -702,15 +761,24 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                             "may exceed that default. Confirm the job needs them.",
                             lines.permission(name, next(iter(above))))
             else:
+                lost = {scope: old_value[scope] for scope in SCOPES
+                        if LEVELS[new_value[scope]] < LEVELS[old_value[scope]]}
+                if lost and old_job is not None:
+                    removed_grants.append((base_path, name, lost))
                 for scope in sorted(SCOPES):
                     old, new = old_value[scope], new_value[scope]
-                    # A new job that declares read access is narrower than any default
-                    # token, so only its write scopes (and id-token) are increases.
-                    if LEVELS[new] > LEVELS[old] and not (old_job is None and new == "read"):
-                        capability = "request an OIDC identity token" if scope == "id-token" else f"use {scope}: {new}"
-                        finding("WF001", path, name, {scope: old}, {scope: new},
-                                f"Job {name} is newly configured to {capability}. Runtime access is not verified.",
-                                lines.permission(name, scope))
+                    # A new job that declares read access is narrower than any default token,
+                    # and most read scopes show only what the repository's readers already see,
+                    # so only write scopes, id-token and the sensitive reads are increases.
+                    if LEVELS[new] <= LEVELS[old] or (new == "read" and (old_job is None
+                                                                         or scope not in SENSITIVE_READS)):
+                        continue
+                    capability = "request an OIDC identity token" if scope == "id-token" else f"use {scope}: {new}"
+                    item = finding("WF001", path, name, {scope: old}, {scope: new},
+                                   f"Job {name} is newly configured to {capability}. Runtime access is not verified.",
+                                   lines.permission(name, scope))
+                    if old_job is None:
+                        new_grants.append((item, path, name, scope, new, capability))
             refs = {}
             for side, doc, job in (("base", before, old_job), ("head", after, new_job)):
                 try:
@@ -938,6 +1006,61 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     severity = "high"
                 finding("WF010", fetch.file, name, None, after_value, message, fetch.line, workflow=path,
                         severity=severity)
+            elif old_job is not None and (granted or new_value is None or unreadable_permissions):
+                # WF003: a privileged job that kept forks' pull requests out, or waited for a
+                # person, no longer does. It runs no pull request content (that is WF010), but
+                # anyone who can open a pull request now starts it with its secrets and token.
+                # The base condition is read under the base's own triggers, and only those whose
+                # events carry the same payload as a head trigger: pull_request becoming
+                # pull_request_target keeps github.event.pull_request, so a fork check could have
+                # stayed. A split into a workflow_run workflow has no such payload, and its checks
+                # move into the other workflow or a step, which this cannot follow.
+                payloads = {PAYLOADS[trigger] for trigger in head_triggers}
+                try:
+                    fork_triggers = sorted(trigger for trigger in set(_triggers(before)) & set(FORK_TRIGGERS)
+                                           if PAYLOADS[trigger] in payloads)
+                except ValueError:
+                    fork_triggers = []
+                # The same test on both sides: a condition that keeps out only unmerged forks
+                # (pull_request.merged == true) and is unchanged is not a removal.
+                kept_out = bool(fork_triggers) and all(excludes_fork_runs(before, name, trigger)
+                                                       for trigger in fork_triggers) \
+                    and not all(excludes_fork_runs(after, name, trigger) for trigger in head_triggers)
+                # A label or approval removed for a trigger whose payload stayed.
+                shared = {trigger for trigger in head_triggers
+                          if PAYLOADS[trigger] in {PAYLOADS[base_trigger] for base_trigger in base_triggers}}
+                lost_in_place = bool(base_gate and shared) and gate(after, new_job, shared) is None
+                if kept_out or lost_in_place:
+                    old_if, new_if = old_job.get("if"), new_job.get("if")
+
+                    def shown(value):
+                        return " ".join(str(value).split())
+                    if kept_out:
+                        lost = "no longer keeps out pull requests from forks"
+                        removed = {"if": shown(old_if)} if old_if is not None else {"keptOut": kept_out}
+                    else:
+                        lost = f"no longer waits for {base_gate}"
+                        removed = {"gate": base_gate}
+                    if old_if is not None and new_if is None:
+                        how = f": its condition `{shown(old_if)}` was removed"
+                    elif old_if is not None and shown(old_if) != shown(new_if):
+                        how = f": its condition changed from `{shown(old_if)}` to `{shown(new_if)}`"
+                    else:
+                        how = ""
+                    finding("WF003", path, name, removed,
+                            {"trigger": sorted(head_triggers), "if": None if new_if is None else shown(new_if)},
+                            f"Job {name} runs on {trigger_text} and {lost}{how}. Anyone who can open a pull "
+                            f"request can now start it, and it has {capability_text}. Restore the condition, or "
+                            "confirm the job is safe to run for any pull request.",
+                            lines.job(name, "if") if new_if is not None else lines.job(name))
+    for path in sorted(old_only):
+        if isinstance(base.files[path], Oversized):
+            continue
+        try:
+            _record_removed(removed_grants, path, parse(base.files[path])[0], {"jobs": {}}, defaults)
+        except (ValueError, yaml.YAMLError, RecursionError):
+            continue  # an unreadable deleted file: nothing to match against
+    _describe_moves(new_grants, removed_grants)
     report["findings"] = _merge_shared(report["findings"])
     if report["inheritedComparisons"]:
         report["assumptions"].append(

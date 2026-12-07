@@ -2,14 +2,14 @@
   "cases": 74,
   "allInputsHashVerified": true,
   "legacyFactsMatch": true,
-  "legacyExpectedFacts": 39,
+  "legacyExpectedFacts": 34,
   "analysis": {
     "complete": 72,
     "incomplete": 2
   },
   "findingsByRule": {
     "WF003": 8,
-    "WF001": 23,
+    "WF001": 18,
     "WF002": 14,
     "WF009": 11,
     "WF004": 8,

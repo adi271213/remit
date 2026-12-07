@@ -2,10 +2,11 @@
 
 A pull request's workflow run can upload any files as an artifact. A privileged job that
 downloads one is safe only while nothing it runs comes from those files: the artifact must land
-somewhere apart from the code the job runs (a directory under $RUNNER_TEMP, or a new
-subdirectory of an otherwise empty workspace), and no later command may execute, source,
-build, or copy out of it. The default destination, the workspace itself, is never apart: files
-there can replace a checked-out script or configuration.
+somewhere apart from the code the job runs (a directory under $RUNNER_TEMP, a new
+subdirectory of an otherwise empty workspace, or one that a checkout of this repository does
+not have), and no later command may execute, source, build, or copy out of it. The default
+destination, the workspace itself, is never apart: files there can replace a checked-out
+script or configuration.
 
 Everything here answers one question conservatively: True only when every later use of the
 download can be read and none of them runs it. Anything unreadable counts as running it.
@@ -13,7 +14,7 @@ download can be read and none of them runs it. Anything unreadable counts as run
 import posixpath
 import re
 
-from .shell import without_comments, without_data_heredocs
+from .shell import git_subcommands, without_comments, without_data_heredocs
 
 _TEMP = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}|\$\{RUNNER_TEMP\}|\$\{process\.env\.RUNNER_TEMP\}"
                    r"|process\.env\.RUNNER_TEMP", re.IGNORECASE)
@@ -26,6 +27,15 @@ _ARCHIVE_FILE = re.compile(r"[\w.-]+\.(?:zip|tar|tgz|tar\.gz|tar\.zst|tar\.xz|gz
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Directories whose contents tools pick up on their own.
 _ACTIVE_DIRECTORIES = frozenset({"node_modules", "bin", "scripts", "src", "lib", "test", "tests"})
+# Dot-directories that git, package managers, editors and CI tools read configuration or code
+# from on their own. Another dot-directory, such as .pr, is only a name.
+_TOOL_DOT_DIRECTORIES = frozenset({
+    ".git", ".github", ".gitea", ".forgejo", ".githooks", ".hooks", ".husky", ".pre-commit", ".cargo", ".yarn",
+    ".pnpm-store", ".npm", ".mvn", ".m2", ".gradle", ".config", ".devcontainer", ".vscode", ".idea", ".circleci",
+    ".buildkite", ".venv", ".tox", ".nox", ".bundle", ".deno", ".bun", ".local", ".docker", ".changeset",
+    ".storybook", ".next", ".nuxt", ".turbo", ".direnv", ".cache", ".terraform", ".kube", ".aws", ".ssh",
+    ".gnupg", ".bin", ".nvm", ".pyenv", ".rbenv", ".asdf", ".mise", ".jenkins", ".gitlab", ".azure-pipelines",
+})
 
 # Commands that only read, move bytes elsewhere, or load an image without running it.
 DATA_COMMANDS = frozenset({
@@ -60,6 +70,11 @@ DATA_ACTIONS = ("actions/upload-artifact@", "actions/upload-pages-artifact@", "a
                 "peaceiris/actions-gh-pages@", "marocchino/sticky-pull-request-comment@",
                 "peter-evans/create-or-update-comment@", "thollander/actions-comment-pull-request@",
                 "actions/cache/save@", "aws-actions/configure-aws-credentials@")
+# Actions that act through the GitHub API on the numbers and names they are given, reading at
+# most their own configuration file: files elsewhere in the workspace are never run.
+API_ACTIONS = ("actions/labeler@", "actions/first-interaction@", "actions/stale@",
+               "amannn/action-semantic-pull-request@", "actions-ecosystem/action-add-labels@",
+               "actions-ecosystem/action-remove-labels@")
 SETUP_ACTIONS = ("actions/cache@", "actions/cache/restore@", "actions/create-github-app-token@",
                  "tibdex/github-app-token@")
 _JS_EXECUTES = re.compile(r"\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork|eval|Function)\s*\("
@@ -70,21 +85,44 @@ _ENV_FILES = re.compile(r"GITHUB_ENV|GITHUB_PATH")
 _ENV_TARGET = re.compile(r"""\d?>>?\s*["']?\$\{?GITHUB_(?:ENV|PATH)\}?["']?""")
 _OUTPUT_USE = re.compile(r"\$\{\{[^}]*?\bsteps\s*\.\s*([\w-]+)\s*\.\s*outputs\b")
 _JS_LOADS = re.compile(r"\b(?:require|import)\s*\(([^)]*)\)")
-_JS_WRITE = re.compile(r"\bwriteFile(?:Sync)?\s*\(\s*(`[^`]*`|'[^']*'|\"[^\"]*\")", re.IGNORECASE)
+_JS_WRITE = re.compile(r"\bwriteFile(?:Sync)?\s*\(\s*(`[^`]*`|'[^']*'|\"[^\"]*\"|[^,()]+(?:\([^()]*\))?)",
+                       re.IGNORECASE)
+# const dir = path.join(process.env.RUNNER_TEMP, 'pr'): a path the script builds and reuses.
+_JS_PATH_VARIABLE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)")
+# await exec.exec('unzip', ['-o', zip, '-d', dir]): an extraction whose words can all be read.
+_JS_EXTRACTION = re.compile(r"(?:\bawait\s+)?\bexec\s*\.\s*exec\s*\(\s*(['\"])(unzip|tar)\1\s*,\s*\[([^\]]*)\]\s*\)")
 _JS_OTHER_WRITES = re.compile(r"\b(?:createWriteStream|appendFile(?:Sync)?|extract|AdmZip|unzipper|decompress"
                               r"|copyFile(?:Sync)?|rename(?:Sync)?|cp(?:Sync)?)\b", re.IGNORECASE)
 _UNSAFE = None  # a location that is not apart from the code the job runs
+# git commands that turn fetched objects into files, or print their content for a file. After
+# git fetch of a pull request, git log, diff, rev-parse and merge-base only read history.
+_MATERIALIZING = frozenset({"checkout", "switch", "restore", "reset", "merge", "rebase", "cherry-pick", "pull",
+                            "worktree", "read-tree", "checkout-index", "stash", "am", "apply", "archive", "show",
+                            "cat-file", "format-patch", "clone", "submodule", "bisect", "revert", "sparse-checkout",
+                            "update-index", "filter-branch", "fast-export", "bundle", "notes", "grep"})
+# Marks a composite action's steps with the id of the step that calls it: outputs its steps set
+# from the artifact are the caller's outputs too.
+_CALLER = "\0caller"
+_INPUT = re.compile(r"\$\{\{\s*inputs\.([A-Za-z_][\w-]*)\s*\}\}", re.IGNORECASE)
+_ANY_INPUT = re.compile(r"\$\{\{[^}]*\binputs\b", re.IGNORECASE)
+_OWN_REF = re.compile(r"\$\{\{\s*(?:github\.event\.repository\.default_branch|github\.sha)\s*\}\}")
+_OWN_REPOSITORY = re.compile(r"\$\{\{\s*github\.repository\s*\}\}")
+_MAX_NESTING = 3
 
 
 class _Walk:
     """The places that hold the artifact, followed through the job's later steps."""
 
-    def __init__(self, checkouts: list[str], env: dict):
+    def __init__(self, checkouts: list[str], env: dict, code=None, foreign=()):
         self.checkouts = checkouts  # workspace paths ("" = root) that earlier steps checked out into
+        self.foreign = set(foreign)  # those that hold another repository or ref, whose files are unknown
+        self.code = code  # reads this repository: local composite actions, and which paths exist
+        self.depth = 0  # composite actions being followed
         self.env = env
         self.places: set[str] = set()
         self.in_workspace = False  # a place inside the workspace: tools that scan it can find the files
         self.outputs: set = set()  # ids of steps that set outputs after reading the artifact (None: no id)
+        self.git_objects = False  # git fetched pull request objects: inert until a git command writes them out
 
     # -- locations ---------------------------------------------------------------------------
     def normalize(self, path: str, cwd: str = "", env: dict | None = None) -> str | None:
@@ -119,10 +157,19 @@ class _Walk:
         top = place.split("/", 1)[0]
         if archive_file and "/" not in place and _ARCHIVE_FILE.fullmatch(place):
             return True  # a single archive with a name of the job's choosing: inert until extracted
-        if top.startswith(".") or top in _ACTIVE_DIRECTORIES:
+        if _active(top):
             return False
-        return not any(c == "" or place == c or place.startswith(c + "/") or c.startswith(place + "/")
-                       for c in self.checkouts)
+        for checkout in self.checkouts:
+            if checkout and (place == checkout or checkout.startswith(place + "/")):
+                return False  # the artifact would land on checked-out files
+            if checkout == "" or place.startswith(checkout + "/"):
+                # Inside a checkout of this repository, a directory the repository does not have
+                # holds only the artifact's files.
+                inner = (place if checkout == "" else place[len(checkout) + 1:]).split("/", 1)[0]
+                if checkout in self.foreign or _active(inner) or self.code is None \
+                        or self.code.present(inner) is not False:
+                    return False
+        return True
 
     def add(self, place: str):
         self.places.add(place)
@@ -173,6 +220,11 @@ class _Walk:
         if not words:
             return True
         program = words[0].strip("'\"")
+        if self.git_objects and program in ("git", "gh"):
+            if program == "gh" and words[1:3] == ["pr", "checkout"]:
+                return False
+            if program == "git" and any(name in _MATERIALIZING for name, _ in git_subcommands(" ".join(words))):
+                return False  # the fetched pull request becomes files
         if touched and program in ("xargs", "parallel", "eval", "source", "."):
             if program in ("xargs", "parallel", "eval") or not refs_free(self, words[1:], cwd, env):
                 return False  # runs what it reads, in a step that reads the artifact
@@ -230,8 +282,12 @@ class _Walk:
         texts = [text for text in _string_values(options)]
         if uses:
             if uses.startswith(("./", "$/")):
-                return not (self.refers(uses, "", env) or any(self.refers(t, "", env) for t in texts)
-                            or self.in_workspace)
+                if self.refers(uses, "", env):
+                    return False
+                inner = self.composite(uses, step)
+                if inner is not None:
+                    return self.follow(inner, step)
+                return not (any(self.refers(t, "", env) for t in texts) or self.in_workspace)
             if uses.casefold().startswith("actions/github-script@"):
                 script = options.get("script") if isinstance(options.get("script"), str) else ""
                 return self.javascript(script, env, step)
@@ -239,6 +295,8 @@ class _Walk:
                 return True
             if any(self.mentions(text, env) for text in texts):
                 return False
+            if uses.casefold().startswith(API_ACTIONS):
+                return True
             # An action that builds or tests the workspace would find files the artifact put there.
             return not self.in_workspace or uses.casefold().startswith(SETUP_ACTIONS) \
                 or "/setup-" in uses.casefold()
@@ -255,6 +313,40 @@ class _Walk:
             self.mark_outputs(step)
         return self.script(_lines(script), cwd, env, touched)
 
+    def composite(self, uses: str, step: dict) -> list | None:
+        """The steps of a local composite action as this step runs them, or None when they
+        cannot be read: no reader, nested too deep, another checkout's copy, or inputs used in
+        expressions this cannot resolve."""
+        if self.code is None or self.depth >= _MAX_NESTING or not uses.startswith("./"):
+            return None
+        path = posixpath.normpath(uses[2:].strip())
+        if path.startswith("..") or any(c == "" or path == c or path.startswith(c + "/") for c in self.foreign):
+            return None
+        document = self.code.composite_action(path)
+        return inline(step, document) if document is not None else None
+
+    def follow(self, inner: list, caller: dict) -> bool:
+        """Walk a composite action's steps where the calling step stands."""
+        saved = self.env
+        self.env = {**self.env, **_env_values(caller.get("env"))}
+        self.depth += 1
+        try:
+            for later in inner:
+                if not isinstance(later, dict):
+                    continue
+                checkout = _checkout_path(later)
+                if checkout is not None:
+                    self.checkouts.append(checkout)
+                    if not _checkout_own(later):
+                        self.foreign.add(checkout)
+                    continue
+                if not self.step(later):
+                    return False
+            return True
+        finally:
+            self.depth -= 1
+            self.env = saved
+
     def sets_environment(self, script: str, env: dict) -> bool:
         """True when a write to $GITHUB_ENV or $GITHUB_PATH could carry a value read from the
         artifact: one that expands a variable or a command, is piped or comes from a heredoc,
@@ -270,6 +362,9 @@ class _Walk:
     def mark_outputs(self, step: dict):
         step_id = step.get("id")
         self.outputs.add(step_id.strip().casefold() if isinstance(step_id, str) and step_id.strip() else None)
+        caller = step.get(_CALLER)
+        if isinstance(caller, str) and caller.strip():
+            self.outputs.add(caller.strip().casefold())
 
     def reads_outputs(self, text: str) -> bool:
         """True when text interpolates an output a step set from the artifact (or any output,
@@ -297,17 +392,88 @@ class _Walk:
     def javascript(self, script: str, env: dict, step: dict | None = None) -> bool:
         if self.reads_outputs(script):
             return False
+        if self.git_objects and _JS_EXECUTES.search(script):
+            return False  # a program the script runs could check the fetched objects out
         if not self.mentions(script, env) and not self.in_workspace:
             return True
         if _JS_EXECUTES.search(script) or _JS_ENV.search(script):
             return False
         if step is not None and _JS_OUTPUT.search(script):
             self.mark_outputs(step)
-        for match in _JS_LOADS.finditer(script):
-            argument = match.group(1).strip()
-            if not re.fullmatch(r"""['"`][\w@/.-]+['"`]""", argument) or argument.strip("'\"`").startswith("."):
-                return False  # a computed or relative module path could be the artifact's
-        return True
+        return all(self.loads_safely(match.group(1).strip()) for match in _JS_LOADS.finditer(script))
+
+    def loads_safely(self, argument: str) -> bool:
+        """True when a require() or import() loads a package, or a file of the workspace that the
+        artifact is not in. A computed path could be the artifact's."""
+        literal = re.fullmatch(r"""(['"`])([^'"`]*)\1""", argument)
+        if not literal:
+            return False
+        module = literal.group(2)
+        if "${" in module:
+            module, count = re.subn(r"^\$\{\s*process\.env\.GITHUB_WORKSPACE\s*\}/", "", module)
+            if not count or "${" in module:
+                return False
+        elif not module.startswith("."):
+            # A package (from node_modules, never apart) or a Node built-in.
+            return re.fullmatch(r"[\w@/.:-]+", module) is not None and not module.startswith("/")
+        place = _join("", module)
+        if not place:
+            return False
+        return not self.holds(place) and not any(p.startswith(place.rstrip("/") + "/") for p in self.places)
+
+
+def _active(name: str) -> bool:
+    return name in _ACTIVE_DIRECTORIES or name in _TOOL_DOT_DIRECTORIES
+
+
+def _text_value(value) -> str | None:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
+
+
+def _map_strings(value, function):
+    if isinstance(value, str):
+        return function(value)
+    if isinstance(value, dict):
+        return {key: _map_strings(item, function) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_map_strings(item, function) for item in value]
+    return value
+
+
+def inline(caller: dict, document: dict) -> list | None:
+    """A composite action's steps as the calling step runs them: each ${{ inputs.x }} becomes
+    the caller's with: value, else the input's default, else empty, as GitHub does. None when the
+    action is not composite or uses an input inside a longer expression."""
+    runs = document.get("runs") if isinstance(document, dict) else None
+    if not isinstance(runs, dict) or str(runs.get("using", "")).casefold() != "composite" \
+            or not isinstance(runs.get("steps"), list):
+        return None
+    values = {}
+    declared = document.get("inputs") if isinstance(document.get("inputs"), dict) else {}
+    for name, spec in declared.items():
+        default = _text_value(spec.get("default")) if isinstance(spec, dict) else None
+        if isinstance(name, str) and default is not None:
+            values[name.casefold()] = default
+    options = caller.get("with") if isinstance(caller.get("with"), dict) else {}
+    for name, value in options.items():
+        text = _text_value(value)
+        if isinstance(name, str) and text is not None:
+            values[name.casefold()] = text
+    steps = _map_strings(runs["steps"], lambda text: _INPUT.sub(lambda m: values.get(m.group(1).casefold(), ""),
+                                                                 text))
+    if any(_ANY_INPUT.search(text) for text in _string_values(steps)):
+        return None
+    caller_id = caller.get("id") if isinstance(caller.get("id"), str) else None
+    if caller_id is None and isinstance(caller.get(_CALLER), str):
+        caller_id = caller[_CALLER]  # a composite inside a composite: the outermost step's id
+    for step in steps:
+        if isinstance(step, dict) and caller_id:
+            step[_CALLER] = caller_id
+    return steps
 
 
 def _join(cwd: str, text: str) -> str | None:
@@ -316,7 +482,7 @@ def _join(cwd: str, text: str) -> str | None:
     if ".." in base.split("/"):
         return None
     if base.startswith("$RUNNER_TEMP"):
-        rest = posixpath.normpath("/" + base[len("$RUNNER_TEMP"):])
+        rest = posixpath.normpath("/" + base[len("$RUNNER_TEMP"):].lstrip("/"))
         return "$RUNNER_TEMP" + ("" if rest == "/" else rest)
     if base.startswith("/"):
         return posixpath.normpath(base)
@@ -431,6 +597,17 @@ def _destination(program: str, words: list[str]) -> str | None:
     return None
 
 
+def _checkout_own(step: dict) -> bool:
+    """True when a checkout fetches this repository at its default branch or the event's commit:
+    the files the analysed snapshot has."""
+    options = step.get("with") if isinstance(step.get("with"), dict) else {}
+    repository, ref = options.get("repository"), options.get("ref")
+    if repository is not None and not (isinstance(repository, str)
+                                       and (not repository.strip() or _OWN_REPOSITORY.fullmatch(repository.strip()))):
+        return False
+    return ref is None or isinstance(ref, str) and (not ref.strip() or _OWN_REF.fullmatch(ref.strip()) is not None)
+
+
 def _checkout_path(step: dict) -> str | None:
     uses = step.get("uses") if isinstance(step.get("uses"), str) else ""
     if not uses.casefold().startswith("actions/checkout@"):
@@ -443,23 +620,116 @@ def _checkout_path(step: dict) -> str | None:
     return "" if "$" in text else posixpath.normpath(text) if text else ""
 
 
+def _split_arguments(text: str) -> list[str]:
+    """A call's arguments, split at top-level commas."""
+    parts, depth, quote, current = [], 0, None, ""
+    for char in text:
+        if quote:
+            quote = None if char == quote else quote
+        elif char in "'\"`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(current.strip())
+            current = ""
+            continue
+        current += char
+    if current.strip():
+        parts.append(current.strip())
+    return parts
+
+
+def _js_path(expression: str, variables: dict) -> str | None:
+    """The path a JavaScript expression names, when it is built only from string literals,
+    process.env.RUNNER_TEMP or GITHUB_WORKSPACE, path.join() and variables holding such paths."""
+    expression = expression.strip().rstrip(";").strip()
+    call = re.fullmatch(r"path\s*\.\s*join\s*\((.*)\)", expression, re.DOTALL)
+    if call:
+        parts = [_js_path(argument, variables) for argument in _split_arguments(call.group(1))]
+        if not parts or any(part is None for part in parts):
+            return None
+        return "/".join(part.strip("/") if i else part.rstrip("/") for i, part in enumerate(parts))
+    if re.fullmatch(r"process\.env\.RUNNER_TEMP", expression):
+        return "$RUNNER_TEMP"
+    if re.fullmatch(r"process\.env\.GITHUB_WORKSPACE", expression):
+        return "${{ github.workspace }}"
+    if len(expression) > 1 and expression[0] in "'\"" and expression[-1] == expression[0]:
+        text = expression[1:-1]
+        return None if "\\" in text else text
+    if len(expression) > 1 and expression[0] == "`" and expression[-1] == "`":
+        def value(match):
+            inner = _js_path(match.group(1), variables)
+            return inner if inner is not None else "\0"
+        text = re.sub(r"\$\{([^}]*)\}", value, expression[1:-1])
+        return None if "\0" in text or "\\" in text else text
+    return variables.get(expression)
+
+
+def _js_variables(script: str) -> dict:
+    """Paths the script keeps in const, let or var names, in order of declaration."""
+    variables = {}
+    for match in _JS_PATH_VARIABLE.finditer(script):
+        path = _js_path(match.group(2), variables)
+        if path is None:
+            variables.pop(match.group(1), None)  # a name reused for something unreadable
+        else:
+            variables[match.group(1)] = path
+    return variables
+
+
+def _js_extractions(script: str, variables: dict) -> tuple[str, list]:
+    """The script without its readable unzip and tar calls, and those calls as (program, words).
+    An extraction whose words cannot all be read stays in the script, where it counts as running
+    a program."""
+    found = []
+
+    def take(match):
+        words = [_js_path(argument, variables) for argument in _split_arguments(match.group(3))]
+        if any(word is None for word in words):
+            return match.group(0)
+        found.append((match.group(2), words))
+        return ""
+    return _JS_EXTRACTION.sub(take, script), found
+
+
 def _download_places(walk: _Walk, step: dict, kind: str, selector: str, env: dict):
-    """(places, the rest of the downloading script, its working directory) for the download step,
-    or None when the artifact lands somewhere that is not apart."""
+    """(places, the rest of the downloading script, its working directory, the rest of a
+    github-script) for the download step, or None when the artifact lands somewhere that is not
+    apart."""
     uses = step.get("uses").strip().casefold() if isinstance(step.get("uses"), str) else ""
     options = step.get("with") if isinstance(step.get("with"), dict) else {}
     if uses.startswith(("actions/download-artifact@", "dawidd6/action-download-artifact@")):
         path = options.get("path")
         place = walk.normalize(path, "", env) if isinstance(path, str) and path.strip() else ""
-        return ([place], [], "") if walk.apart(place) else None
+        return ([place], [], "", None) if walk.apart(place) else None
     if uses.startswith("actions/github-script@"):
         script = options.get("script") if isinstance(options.get("script"), str) else ""
+        variables = _js_variables(script)
+        script, extractions = _js_extractions(script, variables)
         if _JS_OTHER_WRITES.search(script) or _JS_EXECUTES.search(script):
             return None
-        targets = [m.group(1)[1:-1] for m in _JS_WRITE.finditer(script)]
+        targets = []
+        for match in _JS_WRITE.finditer(script):
+            argument = match.group(1).strip()
+            if argument[:1] in "'\"`" and argument[-1:] == argument[:1] and len(argument) > 1:
+                targets.append(argument[1:-1])
+                continue
+            target = _js_path(argument, variables)
+            if target is None:
+                return None  # written to a path the script computes in a way this cannot read
+            targets.append(target)
         if not targets:
             return None
         places = []
+        for program, words in extractions:
+            destination = _destination(program, words)
+            place = walk.normalize(destination, "", env) if destination is not None else ""
+            if place is None or not walk.apart(place):
+                return None
+            places.append(place)
         for target in targets:
             target = re.sub(r"\$\{\s*process\.env\.RUNNER_TEMP\s*\}", "$RUNNER_TEMP", target)
             target = re.sub(r"\$\{\s*process\.env\.GITHUB_WORKSPACE\s*\}/?", "", target)
@@ -475,7 +745,7 @@ def _download_places(walk: _Walk, step: dict, kind: str, selector: str, env: dic
             if place is None or not walk.apart(place, archive_file=True):
                 return None
             places.append(place)
-        return places, [], ""
+        return places, [], "", script
     run = step.get("run")
     if not isinstance(run, str):
         return None
@@ -494,10 +764,18 @@ def _download_places(walk: _Walk, step: dict, kind: str, selector: str, env: dic
                     if cwd is None:
                         return None
             continue
-        places, last, pieces = [], 0, _SEPARATORS.split(line)
+        places, last, pieces, objects = [], 0, _SEPARATORS.split(line), False
+        # A command around a substitution runs after it: git checkout "$(git fetch …)" checks out.
+        inert_line = not any(name in _MATERIALIZING for name, _ in git_subcommands(line))
         for number, piece in enumerate(pieces):
             for words in _commands(piece):
                 program = words[0] if words else ""
+                # Read from the piece's own text: quotes keep an option's value (-c "k=a b") whole.
+                subcommands = [name for name, _ in git_subcommands(piece)] if program == "git" else []
+                if "fetch" in subcommands and inert_line:
+                    # git fetch only adds objects to the repository: nothing is a file yet.
+                    objects, last = True, number
+                    continue
                 if program == "gh" and words[1:3] == ["run", "download"]:
                     directory = next((words[i + 1] for i, w in enumerate(words[:-1]) if w in ("-D", "--dir")), None)
                     place = walk.normalize(directory, cwd, env) if directory else cwd
@@ -516,27 +794,36 @@ def _download_places(walk: _Walk, step: dict, kind: str, selector: str, env: dic
                         return None
                     places.append(place)
                     last = number
-        if not places:
+        if not places and not objects:
             return None
+        walk.git_objects = walk.git_objects or objects
         # Commands after the download on the same line (&& unzip pr.zip && ./build.sh) run next.
         after = [piece for piece in pieces[last + 1:] if piece.strip()]
-        return places, after + lines[index + 1:], cwd
+        return places, after + lines[index + 1:], cwd, None
     return None
 
 
-def stays_data(steps: list, index: int, kind: str, selector: str, env: dict) -> bool:
+def stays_data(steps: list, index: int, kind: str, selector: str, env: dict, code=None) -> bool:
     """True when the artifact downloaded by steps[index] lands apart from the job's code and no
-    later step (or later command of the same script) can run it."""
-    walk = _Walk([p for p in (_checkout_path(s) for s in steps[:index] if isinstance(s, dict)) if p is not None],
-                 dict(env))
+    later step (or later command of the same script) can run it.
+
+    code, when given, reads this repository: its composite actions are followed, and a directory
+    it does not have is apart even inside a checkout of it. It has composite_action(path) -> the
+    parsed action.yml or None, and present(path) -> True, False or None.
+    """
+    earlier = [s for s in steps[:index] if isinstance(s, dict) and _checkout_path(s) is not None]
+    walk = _Walk([_checkout_path(s) for s in earlier], dict(env), code,
+                 [_checkout_path(s) for s in earlier if not _checkout_own(s)])
     step = steps[index]
     step_env = {**walk.env, **_env_values(step.get("env"))}
     found = _download_places(walk, step, kind, selector, step_env)
     if found is None:
         return False
-    places, rest, cwd = found
+    places, rest, cwd, script = found
     for place in places:
         walk.add(place)
+    if script is not None and not walk.javascript(script, step_env, step):
+        return False  # the downloading script itself runs, loads or exports what it saved
     if rest and walk.sets_environment("\n".join(rest), step_env):
         return False
     if rest and "GITHUB_OUTPUT" in "\n".join(rest):
@@ -549,6 +836,8 @@ def stays_data(steps: list, index: int, kind: str, selector: str, env: dict) -> 
         checkout = _checkout_path(later)
         if checkout is not None:
             walk.checkouts.append(checkout)
+            if not _checkout_own(later):
+                walk.foreign.add(checkout)
             continue
         if not walk.step(later):
             return False

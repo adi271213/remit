@@ -22,7 +22,19 @@ to every known scope. A new `id-token: write` is described as an OIDC token requ
 
 A new job's `read` scopes are not reported: they are narrower than any default
 token, so declaring them is hardening, not an increase. Its `write` scopes and
-`id-token: write` are reported, and so is a `read` scope added to an existing job.
+`id-token: write` are reported. A `read` scope added to an existing job is reported
+only for `security-events`, `vulnerability-alerts` and `models`: the first two show
+code scanning and Dependabot alerts that the repository's readers cannot see, and
+the third spends a metered service. Other read scopes, such as `actions: read` or
+`contents: read`, show what anyone who can read the repository already sees.
+
+When a new job's scope was held at the same or a higher level by a job that loses
+it in the same change (the job is removed, its workflow is deleted, or its
+permissions narrow), the finding stays but says the access looks moved rather
+than added, and names that job in `movedFrom` (`file`, `job`). Workflow splits move
+privileged jobs into new files this way; the reviewer should compare the two jobs.
+A job of the same name is preferred as the match, then one that no same-named new
+job claims, then the one in the most similarly named file.
 
 Supported scopes: `actions`, `artifact-metadata`, `attestations`, `checks`,
 `code-quality`, `contents`, `copilot-requests`, `deployments`, `discussions`,
@@ -81,6 +93,24 @@ maintainer's label, and the finding says so. Narrowing the types, removing or
 reordering triggers, and branch/path filter changes are not reported. `pull_request` and the review
 events are not in the list because GitHub restricts tokens and secrets for fork
 PRs on those events. Trigger findings are independent of token permissions.
+
+A job-level WF003 is reported when a privileged job (write scopes, OIDC, secrets,
+an environment, or the repository's default token) on `pull_request_target`,
+`workflow_run` or `issue_comment` no longer keeps out forks' pull requests, or
+no longer waits for a label, environment approval or checked comment command,
+and runs no pull request content (that is WF010). Removing
+`if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name`
+while moving a job from `pull_request` to `pull_request_target` is the typical
+case: forks' pull requests now start it with its secrets. The finding names the
+removed or changed condition in `before`. Conditions are compared only across
+triggers whose events carry the same payload (`pull_request` and
+`pull_request_target`; `workflow_run`; `issue_comment`). A split into a
+`pull_request` workflow and a `workflow_run` workflow is not reported here: a
+check on `github.event.pull_request` can't stay in a `workflow_run` job, and it
+usually moves into the triggering workflow or a step, which Remit doesn't
+follow. Review that the privileged half checks the pull request again through
+the API, since a fork's pull request runs its own copy of the triggering
+workflow.
 
 ## WF004: secret reference added
 
@@ -233,6 +263,56 @@ The finding lists the trigger and what the job can use. It is also reported when
 an existing checkout becomes privileged because the trigger changed, and when the
 pattern appears inside a local action or reusable workflow the job uses. A
 version bump of a download action is quiet.
+
+**Downloads and fetches that stay data.** An artifact, or an archive saved to a
+file of the job's choosing, is quiet only when it lands apart from the job's code
+and nothing the job runs afterwards can run it. Apart means `$RUNNER_TEMP`,
+`/tmp`, a new subdirectory of a workspace with no checkout over it, or a
+directory that a checkout of this repository (its default branch or the event's
+commit) does not have. Directories that tools read on their own (`.github`,
+`.git`, `.husky`, `.cargo`, `node_modules`, `scripts`, `src` and others) are never
+apart, and neither is a directory inside a checkout of another repository or ref,
+or one Remit can't tell is absent. Every later step is then read:
+
+- a command that runs, sources, extracts or copies out of the download, passes
+  its path to a program Remit doesn't know, or writes a value read from it to
+  `$GITHUB_ENV`, `$GITHUB_PATH` or a step output that a later script expands,
+  counts as running it, and so does a build tool run over the workspace when
+  the download is in the workspace;
+- a local composite action is followed: its steps are read where the calling
+  step stands, with each `${{ inputs.x }}` replaced by the caller's value or the
+  input's default. An input used inside a longer expression, an action Remit
+  can't read, and a local action that is not composite count as running it when
+  they are handed the download, or when the download is in the workspace;
+- `actions/github-script` may read the files (`fs.readFileSync`, `JSON.parse`).
+  Running a program, `eval`, exporting variables, or loading a module counts as
+  running it, unless the module is a package or a file of the workspace outside
+  the download (`` import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/x.mjs`) ``);
+- `actions/labeler`, `actions/first-interaction`, `actions/stale`,
+  `amannn/action-semantic-pull-request` and the `actions-ecosystem` label
+  actions only call the GitHub API, so a download in the workspace does not
+  make them count; one whose inputs name the download still does.
+
+A download made inside a composite action is judged with the calling job's
+other steps around it. In `actions/github-script`, the written file may be named
+through `path.join`, `process.env.RUNNER_TEMP` and the script's own `const`
+paths, and an `exec.exec('unzip' | 'tar', […])` whose words can all be read is
+an extraction to its destination rather than a program.
+
+`git fetch` of a pull request only adds its commits to the repository. It is
+quiet while no visible command writes them out: `git checkout`, `switch`,
+`restore`, `reset`, `merge`, `rebase`, `cherry-pick`, `pull`, `worktree`,
+`read-tree`, `checkout-index`, `stash`, `am`, `apply`, `archive`, `show`,
+`cat-file`, `format-patch` and similar, `gh pr checkout`, or any program run
+from an `actions/github-script` script after the fetch. Such a command anywhere
+on the fetch's own line counts too (`git checkout "$(git fetch …; echo FETCH_HEAD)"`).
+`git diff`, `git log` and `git rev-parse` only read history.
+
+Scripts and programs of the job's own repository (`go run ./.github/scripts/x`,
+`"$GITHUB_ACTION_PATH/resolve.sh"`) are trusted to treat what they are given as
+data: Remit does not read inside them. A script that receives the download's
+path through an environment variable, or that checks out the fetched commits
+itself, is not seen.
 
 A checkout that puts only documentation in the workspace is not reported when
 nothing later in the job can execute or interpret it: a sparse checkout with

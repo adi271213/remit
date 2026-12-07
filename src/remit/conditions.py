@@ -355,6 +355,23 @@ def merged_only(document: dict, name: str) -> bool:
     return not excludes_untrusted_runs(document, name, "pull_request_target", facts)
 
 
+# The triggers that start a job for a fork's pull request. pull_request runs get no secrets and
+# a read-only token, but its payload is pull_request_target's, so a condition that keeps forks
+# out reads the same on both.
+FORK_TRIGGERS = ("issue_comment", "pull_request", "pull_request_target", "workflow_run")
+# Triggers whose events carry the same payload, so a condition on one reads the same on the other.
+PAYLOADS = {"pull_request": "pull request", "pull_request_target": "pull request", "workflow_run": "workflow run",
+            "issue_comment": "comment"}
+
+
+def excludes_fork_runs(document: dict, name: str, trigger: str) -> bool:
+    """excludes_untrusted_runs for any of FORK_TRIGGERS, pull_request included."""
+    if trigger == "pull_request":
+        facts = [{**BASE_FACTS, "github.event_name": "pull_request", **FORK_FACTS["pull_request_target"]}]
+        return excludes_untrusted_runs(document, name, trigger, facts)
+    return excludes_untrusted_runs(document, name, trigger)
+
+
 def workflow_run_excludes_pull_requests(document: dict, name: str) -> bool:
     """True when job name, or a job it needs, only runs for workflow_run runs not caused by pull requests."""
     return excludes_untrusted_runs(document, name, "workflow_run")

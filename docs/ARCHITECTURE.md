@@ -8,12 +8,13 @@
 | `scripts/action_runner.py` | Stdlib-only controller. Verifies the bundled PyYAML against its SHA-256 manifest, runs the scanner in a child process with a 90 s timeout, checks the report is consistent with the exit code, and publishes outputs and the job summary. Any setup failure still produces an explicit `error` report. Findings become line annotations, most serious first, with the analysis status ahead of them; all repository-controlled text in commands is escaped, and the report is printed between `::stop-commands::` markers. |
 | `scripts/action_entry.py` | Resolves base/head SHAs from inputs or the PR event and calls the CLI. |
 | `src/remit/cli.py` | The `scan` and `audit` commands: argument parsing, report output, exit codes. |
-| `src/remit/sources.py` | Reads workflow files from a directory or from Git objects, with size limits. |
+| `src/remit/sources.py` | Reads workflow files from a directory or from Git objects, with size limits, and on request another repository file or whether a path exists. |
 | `src/remit/scan.py` | YAML parsing, rename detection, WF001–WF004 and WF009–WF013, and assembly of the report. |
 | `src/remit/flows.py` | What code a job runs: third-party actions and fetches of pull request content, followed into local composite actions and reusable workflows. |
+| `src/remit/artifacts.py` | Whether a downloaded artifact, archive or `git fetch` stays data: where it lands, and every later command, `github-script` and local composite action step that could run it. |
 | `src/remit/shell.py` | A one-pass reader of script lines: words, quotes and command substitutions, the subcommand of a `git` command, and the name of a branch that `git checkout -b` creates. Linear in the line's length. |
 | `src/remit/checkouts.py` | WF013: matches each `actions/checkout` step to the same step on the base side (by id, then by position among unchanged steps) before comparing `persist-credentials`. |
-| `src/remit/conditions.py` | Whether a `workflow_run` job's `if:` rules out runs caused by pull requests: a small parser and three-valued evaluator with size and nesting budgets. |
+| `src/remit/conditions.py` | Whether a job's `if:` rules out runs caused by forks' pull requests (`workflow_run`, `pull_request_target`, `pull_request`, `issue_comment`): a small parser and three-valued evaluator with size and nesting budgets. |
 | `src/remit/contexts.py` | WF005/WF007/WF008: runner and environment normalisation and matrix expansion. |
 | `src/remit/expressions.py` | Identifier grammar shared by secret and matrix parsing. |
 | `src/remit/yaml_limits.py` | Bounds the composed YAML graph before any Python objects are built. |

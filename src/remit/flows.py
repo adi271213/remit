@@ -15,7 +15,7 @@ import yaml
 
 from .checkouts import Checkout
 from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
-from .artifacts import stays_data
+from .artifacts import inline, stays_data
 from .shell import (dynamic_code, git_subcommands, shell_assignments, without_comments, without_data_heredocs,
                     without_new_branch_names)
 from .sources import Snapshot, safe_relative
@@ -1357,9 +1357,42 @@ class LocalCode:
                     job_steps=True, sequence=f"{file}|{name}")
         return codes, fetches
 
-    def _steps(self, file, steps, steps_node, codes, fetches, depth, seen, ctx, job_steps=False, sequence=None):
+    def composite_action(self, path: str) -> dict | None:
+        """A local action's parsed action.yml, for following data into it. Unlike _load, a file
+        that cannot be read is not an issue here: the caller then stays conservative."""
+        base = f"{path}/" if path and path != "." else ""
+        for candidate in (base + "action.yml", base + "action.yaml"):
+            text = self.text(candidate)
+            if text is None:
+                continue
+            try:
+                document, _ = self.load_yaml(text)
+            except (ValueError, yaml.YAMLError, RecursionError):
+                return None
+            return document if isinstance(document, dict) else None
+        return None
+
+    def present(self, path: str) -> bool | None:
+        return self.snapshot.present(path) if self.snapshot.present is not None else None
+
+    def _steps(self, file, steps, steps_node, codes, fetches, depth, seen, ctx, job_steps=False, sequence=None,
+               frame=None):
+        """frame: for the steps of a composite action that a job's step calls, (the job's steps,
+        that step's index, that step, the action's document), so a download inside the action is
+        judged with the job's other steps around it."""
         if not isinstance(steps, list):
             return
+
+        def stays(index, kind, selector):
+            if job_steps:
+                return stays_data(steps, index, kind, selector, self._env, self)
+            if frame is not None:
+                caller_steps, at, owner, document = frame
+                inner = inline(owner, document)
+                if inner is not None and len(inner) == len(steps):
+                    return stays_data(caller_steps[:at] + inner + caller_steps[at + 1:], at + index, kind, selector,
+                                      self._env, self)
+            return False
         sequence = f"{file}|" if sequence is None else sequence
         signatures = None  # computed when the list turns out to hold a checkout
         nodes = steps_node.value if isinstance(steps_node, yaml.nodes.SequenceNode) else []
@@ -1373,7 +1406,7 @@ class LocalCode:
             reason = step_unresolved(step) or (None if found else step_unresolved_in(step, step_ctx))
             if not reason and not found and (unseen := unseen_fetch(step, step_ctx)):
                 # As for a pull request download: one saved apart and never opened is data.
-                if not (job_steps and stays_data(steps, index, "script", unseen[1], self._env)):
+                if not stays(index, "script", unseen[1]):
                     reason = unseen[0]
             if reason:
                 line = _key(node, "uses")[0] or _key(node, "run")[0]
@@ -1384,8 +1417,7 @@ class LocalCode:
                     and all(inert(later) for later in steps[index + 1:]):
                 found = None
             # An artifact saved apart from the job's code and only read as data.
-            if found and job_steps and found[0] in ("artifact", "script") \
-                    and stays_data(steps, index, found[0], found[1], self._env):
+            if found and found[0] in ("artifact", "script") and stays(index, found[0], found[1]):
                 found = None
             if found:
                 line = _key(node, "uses")[0] or _key(node, "run")[0]
@@ -1409,7 +1441,7 @@ class LocalCode:
                     codes.append(Checkout(sequence, index, key, step_id and step_id.strip(), persists, shown,
                                           file, uses_line, signatures))
                 followed = self._uses(step, step["uses"], file, uses_line, codes, fetches, depth, seen, False,
-                                      step_ctx, later=ctx)
+                                      step_ctx, later=ctx, frame=(steps, index) if job_steps else None)
                 if not followed:
                     ctx.forget_known()
             mount = checkout_mount(step, self.repository)
@@ -1420,8 +1452,9 @@ class LocalCode:
             _record_writes(step, step_ctx, ctx)
             ctx.outputs.update(step_ctx.outputs)
 
-    def _uses(self, owner, value, file, line, codes, fetches, depth, seen, job_level, ctx, later=None):
-        """later: the context the caller's following steps see, for a composite's $GITHUB_ENV writes."""
+    def _uses(self, owner, value, file, line, codes, fetches, depth, seen, job_level, ctx, later=None, frame=None):
+        """later: the context the caller's following steps see, for a composite's $GITHUB_ENV writes.
+        frame: (the job's steps, this step's index) when a job's own step calls the action."""
         if not value.startswith(LOCAL_PREFIXES):
             target = third_party_target(value, self.repository)
             if target:
@@ -1486,7 +1519,8 @@ class LocalCode:
                 inner = Context(env=dict(ctx.env), inputs=inputs, known=set(ctx.known))
                 runs_node = _key(node, "runs")[1]
                 self._steps(candidate, runs.get("steps"), _key(runs_node, "steps")[1],
-                            codes, fetches, depth + 1, seen | {candidate}, inner)
+                            codes, fetches, depth + 1, seen | {candidate}, inner,
+                            frame=(*frame, owner, document) if frame is not None else None)
                 # $GITHUB_ENV writes inside the action reach the caller's later steps, and count
                 # as the caller's own exports when the caller is itself a composite action. A
                 # step's own env: inside the action is never an export.
