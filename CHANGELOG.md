@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 1.4.4 — 2026-12-07
 
 From running Remit on 20 open pull requests that split `pull_request_target`
 workflows into an unprivileged `pull_request` workflow and a privileged
@@ -48,6 +48,8 @@ every write scope is still reported, and that change now has its own finding.
 The 74-PR replay now expects 34 findings, not 39: the five `contents: read`
 WF001 findings in three of its cases are gone, and their `id-token: write`
 findings remain. Everything else is unchanged.
+
+Recorded runs: [CI on pull request #57](https://github.com/adi271213/remit/actions/runs/47906379840).
 
 ## Version 1.4.3 — 2026-12-05
 
