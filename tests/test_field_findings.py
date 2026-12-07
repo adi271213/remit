@@ -61,10 +61,96 @@ class ReadOnlyScopesOnNewJobs(unittest.TestCase):
         head = base + JOB.format(name="b", extra="    permissions: {contents: write, id-token: write}\n")
         self.assertEqual(rules(scan({WF: base}, {WF: head})), ["WF001", "WF001"])
 
-    def test_read_scope_added_to_an_existing_job_is_still_reported(self):
+    def test_ordinary_read_scope_added_to_an_existing_job_is_quiet(self):
+        # Field trial: workflow splits added actions: read or contents: read to existing jobs
+        # 14 times; each shows only what the repository's readers already see.
+        base = workflow(JOB.format(name="a", extra="    permissions: {pull-requests: write}\n"))
+        head = workflow(JOB.format(name="a", extra="    permissions: {pull-requests: write, contents: read, "
+                                                    "actions: read}\n"))
+        self.assertEqual(rules(scan({WF: base}, {WF: head})), [])
+
+    def test_sensitive_read_scope_added_to_an_existing_job_is_still_reported(self):
         base = workflow(JOB.format(name="a", extra="    permissions: {contents: read}\n"))
-        head = workflow(JOB.format(name="a", extra="    permissions: {contents: read, actions: read}\n"))
-        self.assertEqual(rules(scan({WF: base}, {WF: head})), ["WF001"])
+        for scope in ("security-events", "vulnerability-alerts", "models"):
+            with self.subTest(scope=scope):
+                head = workflow(JOB.format(name="a", extra=f"    permissions: {{contents: read, {scope}: read}}\n"))
+                report = scan({WF: base}, {WF: head})
+                self.assertEqual([(f["rule"], f["after"]) for f in report["findings"]],
+                                 [("WF001", {scope: "read"})])
+
+    def test_sensitive_read_scope_on_a_new_job_stays_quiet(self):
+        base = workflow(JOB.format(name="a", extra=""), permissions="{contents: read}")
+        head = base + JOB.format(name="b", extra="    permissions: {security-events: read}\n")
+        self.assertEqual(rules(scan({WF: base}, {WF: head})), [])
+
+
+class JobsMovedBySplits(unittest.TestCase):
+    """A workflow split moves the privileged job into a new file: the access is kept, not added."""
+    OTHER = ".github/workflows/labeler.yml"
+
+    def test_job_moved_to_a_new_file_says_it_moved(self):
+        base = {WF: workflow(JOB.format(name="label", extra="    permissions: {pull-requests: write}\n"),
+                             JOB.format(name="build", extra=""), permissions="{}")}
+        head = {WF: workflow(JOB.format(name="build", extra=""), permissions="{}"),
+                self.OTHER: workflow(JOB.format(name="label", extra="    permissions: {pull-requests: write}\n"),
+                                     on="workflow_run")}
+        report = scan(base, head)
+        moved = [f for f in report["findings"] if f["rule"] == "WF001"]
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0]["movedFrom"], {"file": WF, "job": "label"})
+        self.assertIn("looks moved, not added", moved[0]["message"])
+        self.assertIn(f"job label in {WF}", moved[0]["message"])
+
+    def test_job_moved_out_of_a_deleted_file_says_it_moved(self):
+        base = {WF: workflow(JOB.format(name="triage", extra="    permissions: {issues: write}\n"))}
+        head = {self.OTHER: workflow(JOB.format(name="label", extra="    permissions: {issues: write}\n"))}
+        moved = [f for f in scan(base, head)["findings"] if f["rule"] == "WF001"]
+        self.assertEqual(moved[0]["movedFrom"], {"file": WF, "job": "triage"})
+
+    def test_renamed_job_in_the_same_file_names_only_the_job(self):
+        base = {WF: workflow(JOB.format(name="triage", extra="    permissions: {pull-requests: write}\n"))}
+        head = {WF: workflow(JOB.format(name="label", extra="    permissions: {pull-requests: write}\n"))}
+        moved = [f for f in scan(base, head)["findings"] if f["rule"] == "WF001"]
+        self.assertIn("which job triage loses in this change", moved[0]["message"])
+
+    def test_access_moved_out_of_a_job_that_stays_prefers_that_job(self):
+        # Field trial: a split leaves greeting in the old file without access and adds a new
+        # greeting job with it, while an unrelated triage job with the scope is removed.
+        base = {WF: workflow(JOB.format(name="greeting", extra="    permissions: {pull-requests: write}\n")),
+                self.OTHER: workflow(JOB.format(name="triage", extra="    permissions: {pull-requests: write}\n"))}
+        head = {WF: workflow(JOB.format(name="greeting", extra="    permissions: {}\n")),
+                ".github/workflows/greet.yml": workflow(
+                    JOB.format(name="greeting", extra="    permissions: {pull-requests: write}\n"))}
+        moved = [f for f in scan(base, head)["findings"] if f["rule"] == "WF001"]
+        self.assertEqual(moved[0]["movedFrom"], {"file": WF, "job": "greeting"})
+
+    def test_a_source_claimed_by_a_same_named_job_is_not_reused(self):
+        # Field trial: greeting moved from greetings.yml, and label from pr-labeler.yml's triage.
+        greetings, labeler = ".github/workflows/greetings.yml", ".github/workflows/pr-labeler.yml"
+        write = "    permissions: {pull-requests: write}\n"
+        base = {greetings: workflow(JOB.format(name="greeting", extra=write)),
+                labeler: workflow(JOB.format(name="triage", extra=write))}
+        head = {greetings: workflow(JOB.format(name="greeting", extra="    permissions: {}\n")),
+                labeler: workflow(JOB.format(name="collect", extra="    permissions: {}\n")),
+                ".github/workflows/greetings-pr.yml": workflow(JOB.format(name="greeting", extra=write)),
+                ".github/workflows/pr-labeler-apply.yml": workflow(JOB.format(name="label", extra=write))}
+        moved = {f["job"]: f["movedFrom"] for f in scan(base, head)["findings"] if f["rule"] == "WF001"}
+        self.assertEqual(moved, {"greeting": {"file": greetings, "job": "greeting"},
+                                 "label": {"file": labeler, "job": "triage"}})
+
+    def test_weaker_removed_job_does_not_explain_new_write_access(self):
+        base = {WF: workflow(JOB.format(name="triage", extra="    permissions: {pull-requests: read}\n"))}
+        head = {WF: workflow(JOB.format(name="label", extra="    permissions: {pull-requests: write}\n"))}
+        found = [f for f in scan(base, head)["findings"] if f["rule"] == "WF001"]
+        self.assertNotIn("movedFrom", found[0])
+        self.assertIn("newly configured", found[0]["message"])
+
+    def test_existing_job_gaining_access_is_not_called_a_move(self):
+        base = {WF: workflow(JOB.format(name="a", extra="    permissions: {}\n"),
+                             JOB.format(name="gone", extra="    permissions: {issues: write}\n"))}
+        head = {WF: workflow(JOB.format(name="a", extra="    permissions: {issues: write}\n"))}
+        found = [f for f in scan(base, head)["findings"] if f["rule"] == "WF001"]
+        self.assertNotIn("movedFrom", found[0])
 
 
 class RunnersBecomingHosted(unittest.TestCase):

@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+From running Remit on 20 open pull requests that split `pull_request_target`
+workflows into an unprivileged `pull_request` workflow and a privileged
+`workflow_run` workflow. Of 71 findings, 25 were noise, and one change a
+reviewer should see was reported only as a new trigger. On the same 20 pull
+requests, WF010 findings fell from 9 to 0 and WF001 findings from 30 to 16;
+every write scope is still reported, and that change now has its own finding.
+
+- **WF010 follows data into more places.** A download or fetch stays quiet
+  only while nothing can run it; these are now read instead of assumed to run
+  it:
+  - local composite actions handed the download, with their inputs filled in,
+    and downloads made inside a composite action, judged with the calling
+    job's later steps;
+  - in `actions/github-script`, paths built with `path.join` and
+    `process.env.RUNNER_TEMP`, an `exec.exec('unzip' | 'tar', …)` to a
+    directory apart, and modules loaded from the workspace outside the
+    download;
+  - a directory that a checkout of this repository's default branch doesn't
+    have, such as `.pr`; tool directories (`.github`, `.husky`, `node_modules`
+    and others) still fire;
+  - actions that only call the GitHub API (`actions/labeler`,
+    `actions/first-interaction`, `actions/stale` and others);
+  - `git fetch` of a pull request, which only adds commits: it fires once a
+    visible command writes them out (`git checkout`, `worktree`, `reset`,
+    `show`, `apply` and others, or any program from `github-script`).
+- **WF001 reports read scopes only where they matter.** A read scope added to
+  an existing job is reported for `security-events`, `vulnerability-alerts`
+  and `models` only. `actions: read` and `contents: read` show nothing the
+  repository's readers can't see.
+- **Moved access is labelled as moved.** When a new job gets a scope that a
+  job removed or narrowed in the same change had, WF001 says the access looks
+  moved and names that job in `movedFrom`.
+- **WF003 reports a removed fork check or gate.** A privileged job that no
+  longer keeps out forks' pull requests, or no longer waits for a label or
+  approval, is reported even when it runs no pull request content: for
+  example a cleanup job moved from `pull_request` to `pull_request_target`
+  that loses its same-repository `if:` and keeps its deploy token.
+- A label check now counts as required when the other side of `||` reads a
+  payload the job's event doesn't carry (`github.event.workflow_run.event ==
+  'pull_request'` on an `issue_comment` run).
+- `$RUNNER_TEMP` paths no longer get a doubled slash
+  (`$RUNNER_TEMP//pr`) inside the analysis.
+
+The 74-PR replay now expects 34 findings, not 39: the five `contents: read`
+WF001 findings in three of its cases are gone, and their `id-token: write`
+findings remain. Everything else is unchanged.
+
 ## Version 1.4.3 — 2026-12-05
 
 - **WF010 sees more ways to fetch a pull request.** Each was reported

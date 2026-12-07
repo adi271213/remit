@@ -3,7 +3,7 @@
 `manifest.jsonl` lists 74 public pull requests from 2021–2026 that changed GitHub
 Actions workflows. For each one it records the exact base and head commits, every
 workflow file on both sides with its SHA-256 and source URL, and the expected
-WF001, WF003 and WF004 findings (39 in total). `manifest.sha256` pins the manifest.
+WF001, WF003 and WF004 findings (34 in total). `manifest.sha256` pins the manifest.
 
 ```sh
 # Download inputs (hash-checked) and replay
@@ -49,7 +49,9 @@ left out it is 41 of 64.
 
 Measured with zizmor 1.32.0. Online audits were skipped, and code scanning
 matches alerts by fingerprint rather than count, so treat these numbers as an
-approximation.
+approximation. The table predates the change that stopped WF001 reporting a
+`contents: read` added to an existing job: five of its 23 WF001 findings were of
+that kind, and the replay now expects 18. The comparison has not been run again.
 
 **Caveats.** The cases were chosen by hand rather than sampled, and the expected
 findings were labelled by the project rather than by independent reviewers. Some

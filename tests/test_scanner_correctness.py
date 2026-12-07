@@ -303,7 +303,7 @@ class BranchNameSubstitutions(unittest.TestCase):
                        "git checkout -- -b $PR_REF",
                        "git checkout -b x $PR_REF",
                        "git checkout -b x; git reset --hard $PR_REF",
-                       "git fetch origin -b $PR_REF"):
+                       "git fetch origin -b $PR_REF\ngit checkout FETCH_HEAD"):
             with self.subTest(script=script):
                 self.assertEqual(len(self.pwn(script)), 1)
 
@@ -316,8 +316,10 @@ class BranchNameSubstitutions(unittest.TestCase):
                 self.assertEqual(self.pwn(script), [])
 
     def test_options_between_git_and_its_subcommand_are_read(self):
-        for script in ("git -C repo fetch origin $PR_REF", 'git -c "user.name=a b" checkout $PR_REF',
-                       "git --git-dir=.g reset --hard $PR_REF", "git -C repo fetch origin pull/7/head",
+        # A fetch alone only adds objects: each fetch here is checked out on the next line.
+        for script in ("git -C repo fetch origin $PR_REF\ngit -C repo checkout FETCH_HEAD",
+                       'git -c "user.name=a b" checkout $PR_REF', "git --git-dir=.g reset --hard $PR_REF",
+                       "git -C repo fetch origin pull/7/head\ngit -C repo checkout FETCH_HEAD",
                        'bash -c "git -C repo fetch origin $PR_REF"'):
             with self.subTest(script=script):
                 self.assertEqual(len(self.pwn(script)), 1)

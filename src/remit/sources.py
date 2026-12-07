@@ -41,6 +41,10 @@ class Snapshot:
     # Workflow files that could not be read. Keeping these beside the readable files lets
     # comparison continue while still making the report an error.
     errors: dict[str, str] = field(default_factory=dict, compare=False)
+    # Whether the repository has anything (a file or a directory) at a path: True, False, or
+    # None when that cannot be told. An artifact saved to a directory the repository lacks
+    # cannot replace any of its files.
+    present: Callable[[str], bool | None] | None = field(default=None, compare=False, repr=False)
 
 
 def merge_base(repo: str | Path, base: str, head: str) -> str | None:
@@ -205,7 +209,17 @@ def directory(root: str | Path) -> Snapshot:
             os.close(fd)
         return _text(blob) if budget.allow(len(blob)) else None
 
-    return Snapshot("directory:sha256:" + digest.hexdigest(), files, _memoized(read), errors)
+    def present(path: str) -> bool | None:
+        relative = safe_relative(path)
+        if relative is None or not relative:
+            return None
+        target = root / relative
+        try:
+            return target.exists() or target.is_symlink()
+        except OSError:
+            return None
+
+    return Snapshot("directory:sha256:" + digest.hexdigest(), files, _memoized(read), errors, present)
 
 
 def _git(repo: str | Path, *args: str) -> bytes:
@@ -302,5 +316,14 @@ def git_snapshot(repo: str | Path, ref: str) -> Snapshot:
         except (InputError, ValueError, IndexError):
             return None
 
+    def present(path: str) -> bool | None:
+        relative = safe_relative(path)
+        if relative is None or not relative:
+            return None
+        try:
+            return bool(_git(repo, "ls-tree", "-z", "--full-tree", commit, "--", relative).strip(b"\0"))
+        except InputError:
+            return None
+
     files = _decode(blobs, errors)
-    return Snapshot(commit, files, _memoized(read), errors)
+    return Snapshot(commit, files, _memoized(read), errors, present)

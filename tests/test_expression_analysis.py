@@ -150,7 +150,7 @@ class ScriptSinks(unittest.TestCase):
 
     def test_shell_locals_carry_pull_request_content(self):
         for script in ('REF="${{ github.event.pull_request.head.sha }}"\n          git checkout "$REF"',
-                       "export REF=${{ github.head_ref }}\n          git fetch origin $REF",
+                       "export REF=${{ github.head_ref }}\n          git fetch origin $REF\n          git checkout FETCH_HEAD",
                        'declare -r REF=$(gh pr view 1 --json headRefOid -q .headRefOid)\n          git reset --hard "$REF"',
                        'read -r REF <<< "${{ github.event.pull_request.head.sha }}"\n          git checkout "${REF}"',
                        "SHA=$(jq -r .pull_request.head.sha \"$GITHUB_EVENT_PATH\")\n          git checkout $SHA",

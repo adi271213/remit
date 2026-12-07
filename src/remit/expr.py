@@ -568,21 +568,51 @@ def _requires(node, check, depth: int = 0, events: frozenset | None = None) -> b
 
 
 _EVENT_NAME = ("github", "event_name")
+# Payload objects only some events carry: on any other event the path is null.
+_PAYLOAD_EVENTS = {
+    "workflow_run": frozenset({"workflow_run"}),
+    "comment": frozenset({"issue_comment", "pull_request_review_comment", "commit_comment", "discussion_comment"}),
+    "review": frozenset({"pull_request_review"}),
+    "issue": frozenset({"issues", "issue_comment"}),
+    "pull_request": frozenset({"pull_request", "pull_request_target", "pull_request_review",
+                               "pull_request_review_comment"}),
+}
+
+
+def _payload_events(node) -> frozenset | None:
+    """The events whose payload has the object a github.event.<object>… path reads, if known."""
+    if isinstance(node, Path) and len(node.parts) >= 3 and node.parts[:2] == ("github", "event") \
+            and isinstance(node.parts[2], str):
+        return _PAYLOAD_EVENTS.get(node.parts[2])
+    return None
+
+
+def _never_null(literal) -> bool:
+    """True when a literal never equals null under GitHub's loose comparison, which converts
+    null to 0: true, or a string with a letter in it ('', '0' and false equal null)."""
+    return isinstance(literal, Literal) and (literal.value is True or isinstance(literal.value, str)
+                                             and any(char.isalpha() for char in literal.value))
 
 
 def _other_event(node, events: frozenset | None, depth: int = 0) -> bool:
-    """True when node can only be true for a github.event_name outside events:
-    github.event_name == 'push', alone or as a side of &&."""
+    """True when node can only be true for a github.event_name outside events: github.event_name
+    == 'push', or a payload object that only other events carry (github.event.workflow_run.event
+    == 'pull_request', github.event.issue.pull_request) tested alone or as a side of &&."""
     if not events or depth > MAX_NESTING:
         return False
+    folded = {event.casefold() for event in events}
     if isinstance(node, Binary) and node.op == "&&":
         return any(_other_event(part, events, depth + 1) for part in _operands(node, "&&"))
     if isinstance(node, Binary) and node.op == "==":
         for path, literal in ((node.left, node.right), (node.right, node.left)):
             if isinstance(path, Path) and path.parts == _EVENT_NAME and isinstance(literal, Literal) \
                     and isinstance(literal.value, str):
-                return literal.value.casefold() not in {event.casefold() for event in events}
-    return False
+                return literal.value.casefold() not in folded
+            carried = _payload_events(path)
+            if carried is not None and _never_null(literal):
+                return carried.isdisjoint(folded)
+    carried = _payload_events(node)
+    return carried is not None and carried.isdisjoint(folded)
 
 
 def _condition(text) -> object | None:

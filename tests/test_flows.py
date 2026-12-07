@@ -91,7 +91,9 @@ class PullRequestContent(unittest.TestCase):
         script = ("      - run: |\n          git checkout -b backport\n"
                   "          git cherry-pick ${{ github.event.pull_request.merge_commit_sha }}\n")
         self.assertEqual(rules(scan({WF: TARGET}, {WF: TARGET + script}), "WF010"), [])
-        fetch = "      - run: git fetch origin ${{ github.event.pull_request.head.sha }}\n"
+        # A fetch alone only adds objects (see ObjectsOnlyFetches): check the fetched commit out.
+        fetch = ("      - run: |\n          git fetch origin ${{ github.event.pull_request.head.sha }}\n"
+                 "          git checkout FETCH_HEAD\n")
         self.assertEqual([r[0] for r in rules(scan({WF: TARGET}, {WF: TARGET + fetch}), "WF010")], ["WF010"])
 
 
