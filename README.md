@@ -89,7 +89,7 @@ commits) to find the commit the PR branched from, which is what Remit compares
 against. It runs the Action pinned to a full commit SHA:
 
 ```yaml
-- uses: adi271213/remit@2cb6fc8a135061ec3ec5759216d47720b223b775 # v1.4.3
+- uses: adi271213/remit@d278b41083858e3079241b8ce2a0c0f69ed69608 # v1.4.4
   with:
     mode: advisory
 ```
@@ -305,7 +305,7 @@ PyPI carries a provenance attestation from this repository. Check it with
 
 ```sh
 pypi-attestations verify pypi --repository https://github.com/adi271213/remit \
-  pypi:remit_actions-1.4.3-py3-none-any.whl
+  pypi:remit_actions-1.4.4-py3-none-any.whl
 ```
 
 **GitHub release.** When a release is published, `release-signing.yml` builds
@@ -314,7 +314,7 @@ Sigstore, and attaches a `.sigstore.json` bundle for each. Check one with
 `sigstore` (`pip install sigstore`):
 
 ```sh
-VERSION=1.4.3
+VERSION=1.4.4
 gh release download "v$VERSION" --repo adi271213/remit --pattern "remit_actions-$VERSION-py3-none-any.whl*"
 sigstore verify github "remit_actions-$VERSION-py3-none-any.whl" \
   --bundle "remit_actions-$VERSION-py3-none-any.whl.sigstore.json" \
