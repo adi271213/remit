@@ -46,7 +46,8 @@ as before.
 - **`repository-projects` is a known permission scope.** It was an error.
 - **WF009 doesn't ask to pin an action already pinned to a full commit SHA.**
 
-Recorded runs: [CI on pull request #60](https://github.com/adi271213/remit/actions/runs/48093201085).
+Recorded runs: [CI on pull request #60](https://github.com/adi271213/remit/actions/runs/48093201085)
+and the [hosted contract](https://github.com/adi271213/remit/actions/runs/48121714158).
 
 ## Version 1.4.4 — 2026-12-07
 
