@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 1.4.5 — 2026-12-08
 
 From running Remit 1.4.4 on 36 more open pull requests that move
 `pull_request_target` workflows to safer patterns. Three reported a `high`
@@ -45,6 +45,8 @@ as before.
   jobs is one finding that names the jobs and lists them in `jobs`.
 - **`repository-projects` is a known permission scope.** It was an error.
 - **WF009 doesn't ask to pin an action already pinned to a full commit SHA.**
+
+Recorded runs: [CI on pull request #60](https://github.com/adi271213/remit/actions/runs/48093201085).
 
 ## Version 1.4.4 — 2026-12-07
 
