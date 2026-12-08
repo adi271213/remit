@@ -244,7 +244,11 @@ def _evaluate(node, facts):
 
 def _call(name, args):
     """The few functions whose result is known from known arguments: fromJSON of a literal
-    array of strings, and contains() over such an array or a string. Anything else is UNKNOWN."""
+    array of strings, contains() over such an array or a string, and startsWith() / endsWith()
+    of strings. Anything else is UNKNOWN."""
+    if name in ("startswith", "endswith") and len(args) == 2 and all(isinstance(a, str) for a in args):
+        text, part = args[0].casefold(), args[1].casefold()
+        return text.startswith(part) if name == "startswith" else text.endswith(part)
     if name == "fromjson" and len(args) == 1 and isinstance(args[0], str):
         try:
             value = json.loads(args[0])
@@ -402,3 +406,139 @@ def excludes_untrusted_runs(document: dict, name: str, trigger: str, runs: list[
         pending.extend([needs] if isinstance(needs, str) else [n for n in needs if isinstance(n, str)]
                        if isinstance(needs, list) else [])
     return False
+
+
+def untrusted_facts(trigger: str) -> list[dict]:
+    """The facts of every run of trigger that a fork's pull request can start: for pull_request,
+    the same payload as pull_request_target (with a read-only token and no secrets)."""
+    if trigger == "pull_request":
+        return [{**BASE_FACTS, "github.event_name": "pull_request", **FORK_FACTS["pull_request_target"]}]
+    return _untrusted_runs(trigger)
+
+
+# Functions that always return a boolean, whatever their arguments.
+_BOOLEAN_CALLS = frozenset({"contains", "startswith", "endswith", "success", "always", "failure", "cancelled"})
+
+
+class Symbol:
+    """The unknown value of a property, such as vars.runner: equal only to the same property, and
+    either truthy or falsy."""
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, other):
+        return isinstance(other, Symbol) and other.name == self.name
+
+    def __hash__(self):
+        return hash(("symbol", self.name))
+
+    def __repr__(self):
+        return f"Symbol({self.name!r})"
+
+
+def possible_values(expression, facts: dict | None = None) -> set | None:
+    """Every value an expression can take under facts, or None when some part of it could be any
+    value. Built for selectors such as runs-on: ${{ cond && 'a' || 'b' }} can be 'a' or 'b' (or the
+    falsy result of cond, never a usable label). A value that is some unknown falsy value is
+    FALSY_UNKNOWN; a property's unknown value is its Symbol."""
+    tree = _parse(expression)
+    if tree is None:
+        return None
+    try:
+        return _values(tree, facts or {})
+    except RecursionError:
+        return None
+
+
+def _values(node, facts) -> set | None:
+    kind = node[0]
+    if kind == "lit":
+        return {node[1]}
+    if kind == "prop":
+        return {facts[node[1]]} if node[1] in facts else {Symbol(node[1])}
+    if kind in ("cmp", "not") or (kind == "call" and node[1] in _BOOLEAN_CALLS):
+        value = _evaluate(node, facts)
+        return {value} if isinstance(value, bool) else {True, False}
+    if kind in ("and", "or"):
+        # a && b is a when a is falsy, else b; a || b is a when a is truthy, else b.
+        decisive = kind == "or"
+        result = set()
+        operands = node[1]
+        for position, operand in enumerate(operands):
+            values = _values(operand, facts)
+            if position == len(operands) - 1:
+                if values is None:
+                    return None
+                result |= values
+                break
+            if values is None:
+                if decisive:
+                    return None  # a truthy unknown value would be the result
+                result.add(FALSY_UNKNOWN)  # a falsy one is the result; a truthy one moves on
+                continue
+            moves_on = False
+            for value in values:
+                if isinstance(value, Symbol):
+                    # Either: as the result when it decides, or moving on when it does not.
+                    result.add(value if decisive else FALSY_UNKNOWN)
+                    moves_on = True
+                elif _truth(value) is decisive:
+                    result.add(value)
+                else:
+                    moves_on = True
+            if not moves_on:
+                break
+        return result
+    return None
+
+
+_NEEDED_OUTPUT = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
+
+
+def blocking_outputs(condition, triggers) -> list[tuple[str, str]]:
+    """The outputs of needed jobs (needs.<job>.outputs.<name>) that can stop a job: with some value,
+    the condition is false for every run of the triggers that a fork's pull request can start.
+    Values tried are the literals each output is compared with and a value it is not compared with."""
+    tree = _parse(condition)
+    if tree is None:
+        return []
+    runs = [facts for trigger in sorted(triggers) for facts in untrusted_facts(trigger)]
+    if not runs:
+        return []
+    found = []
+    for prop in sorted({node[1] for node in _nodes(tree) if node[0] == "prop" and _NEEDED_OUTPUT.fullmatch(node[1])}):
+        literals = {other[1] for node in _nodes(tree) if node[0] == "cmp"
+                    for other in _compared_with(node, prop) if other[0] == "lit"}
+        for value in sorted(literals | {"", "remit-unmatched-value"}, key=str):
+            try:
+                blocked = all(_truth(_evaluate(tree, {**facts, prop: value})) is False for facts in runs)
+            except RecursionError:
+                blocked = False
+            if blocked:
+                match = _NEEDED_OUTPUT.fullmatch(prop)
+                found.append((match.group(1), match.group(2)))
+                break
+    return found
+
+
+def _nodes(tree):
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, tuple) and node and isinstance(node[0], str):
+            yield node
+            for part in node[1:]:
+                if isinstance(part, (tuple, list)):
+                    pending.append(part)
+
+
+def _compared_with(node, prop):
+    """The operands compared with prop in a comparison chain."""
+    operands = [node[1], *(operand for _, operand in node[2])]
+    for position, operand in enumerate(operands):
+        if operand == ("prop", prop):
+            yield from (other for index, other in enumerate(operands) if index != position)

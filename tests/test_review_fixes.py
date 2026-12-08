@@ -71,7 +71,7 @@ class UnknownScope(unittest.TestCase):
             return compare(directory(b), directory(h))
 
     def test_an_unknown_scope_in_one_job_does_not_hide_findings_in_another(self):
-        other = "  k:\n    permissions: {repository-projects: read}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"
+        other = "  k:\n    permissions: {brand-new-scope: read}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"
         report = self.scan("on: pull_request_target\njobs:\n" + self.PWN + other)
         self.assertEqual(report["analysis"], "error")
         self.assertEqual([(f["rule"], f["job"]) for f in report["findings"]], [("WF010", "j")])

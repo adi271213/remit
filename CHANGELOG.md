@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+From running Remit 1.4.4 on 36 more open pull requests that move
+`pull_request_target` workflows to safer patterns. Three reported a `high`
+WF010 for a job that was gated or kept the download as data, one gave 17
+runner findings for a change that only kept forks off custom runners, one
+stopped with an error, and in two a checkout of the pull request was missed.
+On the same
+36 pull requests there are no `high` findings and no errors. There are four
+`medium` findings, each for a gate Remit can't read: one that 1.4.4 rated
+`high`, and three in two pull requests where 1.4.4 missed the checkout. The 20
+pull requests from the 1.4.4 run and the 74-case replay give the same results
+as before.
+
+- **WF010 names a gate it can't read, as `medium`.** A job that waits for a
+  needed job's output (`if: needs.pr-gate.outputs.opted-in != 'false'`), where
+  that job looks like an approval, label or permission check, is reported as
+  `medium`, labelled `Medium, gate not verified`, with the check in
+  `after.unverifiedGate` and a request to confirm it requires a maintainer's
+  approval of the exact commit. Before, such a job was `high`. Paths filters
+  and other outputs are not taken for gates, and removing such a check is
+  reported as a removed gate.
+- **A checkout with `allow-unsafe-pr-checkout` and an output as its ref is
+  pull request content.** The option matters only for a fork's pull request,
+  so a checkout that sets it and takes its `ref:` from a job or step output,
+  an input or a variable is reported. Before, it was missed.
+- **Named registry installs don't run a download.** `npm install --global
+  some-cli@2.1.0`, `pip install ruff==0.6.1`, `cargo install`, `go install
+  module@version` and similar installs by name no longer make a download in
+  the workspace count as run. Installs from paths, requirements files or the
+  project itself still do.
+- **Only `$RUNNER_TEMP` paths that lead to a download name it.** A sibling
+  directory such as `$RUNNER_TEMP/tool-venv` beside the download no longer
+  makes a step count as reading it.
+- **WF005 reads `runs-on` expressions that pick labels.**
+  `${{ cond && 'ubuntu-24.04' || 'my-runner' }}` is read as the labels it can
+  pick. Rewriting it is reported only when it can pick a new custom label, or
+  when a fork's pull request can newly reach one (recorded in `before.forks`
+  and `after.forks`). An unknown property such as `vars.RUNNER` is kept as an
+  unknown label: the same one on both sides compares equal, a new one is
+  reported and leaves the analysis `incomplete`.
+- **One WF005 per runner change in a workflow.** The same change in several
+  jobs is one finding that names the jobs and lists them in `jobs`.
+- **`repository-projects` is a known permission scope.** It was an error.
+- **WF009 doesn't ask to pin an action already pinned to a full commit SHA.**
+
 ## Version 1.4.4 — 2026-12-07
 
 From running Remit on 20 open pull requests that split `pull_request_target`

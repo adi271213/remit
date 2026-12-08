@@ -5,13 +5,14 @@ import re
 from typing import Any
 import yaml
 
-from .report import by_severity
+from .report import SEVERITY_ORDER, by_severity
 from .sources import MAX_FILE, Oversized, Snapshot
-from .contexts import compare_contexts
+from .contexts import compare_contexts, listed_names
 from .conditions import (FORK_TRIGGERS, PAYLOADS, excludes_events, excludes_fork_runs, excludes_untrusted_runs,
                          merged_only)
 from .checkouts import Checkout, weakened
-from .flows import PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, gate, gate_principals
+from .flows import (FULL_SHA, PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, gate, gate_principals,
+                    unverified_gate)
 from .expressions import IDENTIFIER
 from .yaml_limits import MAX_ALIASES, validate_graph
 
@@ -21,7 +22,7 @@ SCOPES = {
     name: {"none", "read", "write"} for name in (
         "actions", "artifact-metadata", "attestations", "checks", "code-quality",
         "contents", "deployments", "discussions", "issues", "packages", "pages",
-        "pull-requests", "security-events", "statuses",
+        "pull-requests", "repository-projects", "security-events", "statuses",
     )
 }
 SCOPES.update({"id-token": {"none", "write"}, "copilot-requests": {"none", "write"},
@@ -48,8 +49,8 @@ LIMITATIONS = [
     "Trigger review covers selected event names only: " + ", ".join(sorted(REVIEW_TRIGGERS)) + ".",
     "Runner ownership/inventory and environment secret/protection settings are not observed. Standard runner "
     "labels follow a documented convention list.",
-    "Only direct static matrix fields resolve runner/environment expressions; unchanged unresolved selections "
-    "compare symbolically under fixed external context.",
+    "Runner/environment expressions resolve only as direct static matrix fields, and for runs-on as expressions "
+    "that pick literal labels; unchanged unresolved selections compare symbolically under fixed external context.",
     "Runner/environment association comparison covers supported static rows with unchanged individual target "
     "sets; it does not trace secret delivery or runtime reachability.",
 ]
@@ -707,13 +708,31 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                         + ". Review who can start it and what it runs.", lines.trigger(trigger))
         except ValueError as exc:
             diagnostic(path, "comparison", str(exc), error=True)
+        context_triggers = []
+        for document in (before, after):
+            try:
+                context_triggers.append(_triggers(document))
+            except (KeyError, TypeError, ValueError):
+                context_triggers.append(None)
+        runner_changes = {}  # one WF005 per runner change in a file, listing every job it reaches
         for name, new_job in sorted(after["jobs"].items()):
             old_job = before["jobs"].get(name)
-            changes, issues, assumptions = compare_contexts(old_job, new_job)
+            changes, issues, assumptions = compare_contexts(old_job, new_job, *context_triggers)
             context_keys = {"WF005": ("runs-on",), "WF007": ("environment",), "WF008": ("environment", "strategy")}
             for change in changes:
-                finding(change["rule"], path, name, change["before"], change["after"], change["message"],
-                        lines.job(name, *context_keys[change["rule"]]))
+                key = (change["rule"], json.dumps(change["before"], sort_keys=True),
+                       json.dumps(change["after"], sort_keys=True), change["message"])
+                if change["rule"] == "WF005" and key in runner_changes:
+                    item = runner_changes[key]
+                    item.setdefault("jobs", [{"workflow": path, "job": item["job"]}]).append(
+                        {"workflow": path, "job": name})
+                    names = listed_names([entry["job"] for entry in item["jobs"]])
+                    item["message"] = f"Jobs {names}: {change['message']}"
+                    continue
+                item = finding(change["rule"], path, name, change["before"], change["after"], change["message"],
+                               lines.job(name, *context_keys[change["rule"]]))
+                if change["rule"] == "WF005":
+                    runner_changes[key] = item
             for kind, reason in issues:
                 diagnostic(path, "comparison", reason, job=name, error=kind == "error")
             for assumption in assumptions:
@@ -873,9 +892,11 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 if granted and code.target not in old_targets and code.target not in reported:
                     reported.add(code.target)
                     via = f" through {code.file}" if code.file != path else ""
+                    pinned = FULL_SHA.fullmatch(code.uses.rsplit("@", 1)[-1].strip()) if "@" in code.uses else None
+                    advice = "Review the action." if pinned else "Review the action and pin it to a full commit SHA."
                     finding("WF009", code.file, name, None, {"uses": code.uses, "privileges": granted},
                             f"Job {name} now runs third-party code from {code.uses}{via}, which can use "
-                            f"{'; '.join(granted)}. Review the action and pin it to a full commit SHA.",
+                            f"{'; '.join(granted)}. {advice}",
                             code.line, workflow=path)
 
             # WF010 / WF011: pull request content brought into a privileged workflow.
@@ -909,6 +930,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             widened = base_who is not None and head_who is not None and not head_who <= base_who
             if widened:
                 head_gate = None
+            # A needed job's output that looks like an approval or label check: named, never trusted.
+            head_check = unverified_gate(after, new_job, head_triggers) if head_gate is None else None
+            base_check = unverified_gate(before, old_job, base_triggers) \
+                if old_job is not None and base_gate is None and base_triggers else None
             # Event data that reaches code in a way that can't be followed: never call that complete.
             old_unresolved = {u.key for u in flows["base"][0] if isinstance(u, Unresolved)} if base_triggers \
                 else set()
@@ -921,8 +946,8 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 return rule, fetch.kind, " ".join(fetch.ref.split()).casefold(), fetch.file
             old_keys = {keyed(f, base_gate) for f in flows["base"][1]} if base_triggers else set()
             # Content that was brought in only after an approval, and now is brought in without one.
-            ungated = {keyed(f, None) for f in flows["base"][1]} if base_triggers and base_gate and not head_gate \
-                else set()
+            ungated = {keyed(f, None) for f in flows["base"][1]} \
+                if base_triggers and (base_gate or base_check) and not (head_gate or head_check) else set()
             capabilities = list(granted)
             if unreadable_permissions:
                 capabilities.append("token permissions that could not be read")
@@ -979,21 +1004,32 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                                    f"{_principal_text(base_who)}, before it brings in pull request content "
                                    f"({fetch.ref}){via}")
                     elif lost_gate:
-                        after_value["gateRemoved"] = base_gate
-                        opening = (f"Job {name} runs on {trigger_text} and no longer waits for {base_gate} before it "
-                                   f"brings in pull request content ({fetch.ref}){via}")
+                        after_value["gateRemoved"] = base_gate or base_check
+                        opening = (f"Job {name} runs on {trigger_text} and no longer waits for "
+                                   f"{base_gate or base_check} before it brings in pull request content "
+                                   f"({fetch.ref}){via}")
                     elif gated:
                         opening = (f"Gated: job {name} runs on {trigger_text} and waits for {head_gate} before it "
                                    f"{'' if _audit else 'now '}brings in the approved pull request commit "
                                    f"({fetch.ref}){via}")
+                    elif head_check:
+                        after_value["unverifiedGate"] = head_check
+                        opening = (f"Job {name} runs on {trigger_text} and waits for {head_check} before it "
+                                   f"{'' if _audit else 'now '}brings in pull request content ({fetch.ref}){via}")
                     else:
                         opening = (f"Job {name} runs on {trigger_text} and {'' if _audit else 'now '}brings in pull "
                                    f"request content ({fetch.ref}){via}")
+                    checked = head_check is not None and not lost_gate
+                    advice = (" Confirm that check passes only once a maintainer has approved this exact commit: "
+                              "if it does not, anyone who opens a pull request runs code with these privileges."
+                              + (f" The reference can move after the check. {_pin_advice(head_triggers)}"
+                                 if fetch.mutable else "")) if checked else ""
                     pending.append((fetch, after_value, f"{opening}. The job has {capability_text}. "
-                                    + _execution_text(runner) + unsafe_text, "low" if gated else "high"))
+                                    + _execution_text(runner) + unsafe_text + advice,
+                                    "low" if gated else "medium" if checked else "high"))
             # One WF010 per job: the most severe source leads, the others are listed with it.
             if pending:
-                pending.sort(key=lambda item: (item[3] != "high", item[0].line is None, item[0].line or 0))
+                pending.sort(key=lambda item: (SEVERITY_ORDER[item[3]], item[0].line is None, item[0].line or 0))
                 fetch, after_value, message, severity = pending[0]
                 others = pending[1:]
                 if others:
@@ -1002,8 +1038,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     listed = "; ".join(f"{f.ref} ({f.file if f.file != path else 'line'}"
                                        + (f" {f.line}" if f.line else "") + ")" for f, *_ in others)
                     message += f" The job also brings in pull request content elsewhere: {listed}."
-                if any(item[3] == "high" for item in others):
-                    severity = "high"
+                # The most severe leads after sorting; nothing listed with it is worse.
                 finding("WF010", fetch.file, name, None, after_value, message, fetch.line, workflow=path,
                         severity=severity)
             elif old_job is not None and (granted or new_value is None or unreadable_permissions):

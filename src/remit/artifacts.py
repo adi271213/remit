@@ -18,6 +18,8 @@ from .shell import git_subcommands, without_comments, without_data_heredocs
 
 _TEMP = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}|\$\{RUNNER_TEMP\}|\$\{process\.env\.RUNNER_TEMP\}"
                    r"|process\.env\.RUNNER_TEMP", re.IGNORECASE)
+# A $RUNNER_TEMP path as written in a script, up to a quote, separator or operator.
+_TEMP_PATH = re.compile(r"\$RUNNER_TEMP(?![A-Za-z0-9_])[^\s\"'`;|&()<>,\]}]*")
 _WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}/?|\$\{?GITHUB_WORKSPACE\}?/?"
                         r"|\$\{process\.env\.GITHUB_WORKSPACE\}/?|process\.env\.GITHUB_WORKSPACE\s*\+?\s*['\"`]?/?",
                         re.IGNORECASE)
@@ -235,6 +237,8 @@ class _Walk:
             target = next((w for w in words[1:] if not w.startswith("-")), "")
             place = self.normalize(target, cwd, env) if target else ""
             return place if place is not None else False
+        if not refs and not here and _registry_install(words) and not (touched and _unreadable(words[1:])):
+            return True  # a package fetched by name from a registry, not read from the workspace
         if self.in_workspace and cwd == "" and program in DIRECTORY_TOOLS - {"chmod", "ln", "install", "sudo",
                                                                              "env", "find", "java", "python",
                                                                              "python2", "python3", "docker"}:
@@ -378,14 +382,30 @@ class _Walk:
         """True when text may name the artifact: its path, its last name, $RUNNER_TEMP for an
         artifact there, or a variable that holds one of those."""
         text = _TEMP.sub("$RUNNER_TEMP", text)
+        if "RUNNER_TEMP" in text and any(p.startswith("$RUNNER_TEMP") for p in self.places) \
+                and self.names_temp_place(text, env):
+            return True
         for place in self.places:
-            if place.startswith("$RUNNER_TEMP") and "$RUNNER_TEMP" in text:
-                return True
             if place in text or place.rsplit("/", 1)[-1] in text:
                 return True
         for name, value in env.items():
             if self.holds(self.normalize(value, "", env)) and re.search(
                     rf"\$\{{?{re.escape(name)}\b|env\.{re.escape(name)}\b", text):
+                return True
+        return False
+
+    def names_temp_place(self, text: str, env: dict) -> bool:
+        """True when a $RUNNER_TEMP path in text may lead to the artifact: $RUNNER_TEMP itself, a
+        directory holding the artifact, the artifact or a file in it, or a path that can't be read.
+        A sibling such as $RUNNER_TEMP/venv beside $RUNNER_TEMP/pr does not. RUNNER_TEMP named any
+        other way (os.environ['RUNNER_TEMP'], $env:RUNNER_TEMP) counts."""
+        found = list(_TEMP_PATH.finditer(text))
+        if text.count("RUNNER_TEMP") > len(found):
+            return True
+        for match in found:
+            place = self.normalize(match.group(0), "", env)
+            if place is None or place == "$RUNNER_TEMP" or self.holds(place) \
+                    or any(p.startswith(place.rstrip("/") + "/") for p in self.places):
                 return True
         return False
 
@@ -554,6 +574,64 @@ def _commands(line: str) -> list[list[str]]:
         if kept:
             out.append(kept)
     return out
+
+
+# Installs that fetch packages by name from a registry into a global or tool location. These
+# read their configuration from the user's home, not from the working directory: npm and pnpm
+# ignore a project's .npmrc in global mode, cargo install and go install pkg@version ignore the
+# project's .cargo/config.toml and go.mod.
+_INSTALLS = {
+    ("npm", "install"): "global", ("npm", "i"): "global", ("npm", "add"): "global",
+    ("pnpm", "add"): "global", ("pnpm", "install"): "global", ("pnpm", "i"): "global",
+    ("yarn", "global"): "add", ("pip", "install"): "", ("pip3", "install"): "", ("pipx", "install"): "",
+    ("uv", "tool"): "install", ("cargo", "install"): "", ("go", "install"): "version", ("gem", "install"): "",
+}
+# Options that name a local file, directory or requirements list to install from.
+_LOCAL_OPTIONS = frozenset({"-r", "--requirement", "-e", "--editable", "-c", "--constraint", "-f", "--find-links",
+                            "--path", "--prefix", "-C", "--dir", "--cwd", "--build-constraint", "--with-requirements"})
+_PACKAGE = re.compile(r"(?:@[A-Za-z0-9][\w.-]*/)?[A-Za-z0-9][\w.+-]*(?:\[[\w,.-]+\])?")
+_GO_PACKAGE = re.compile(r"[a-z0-9][\w.-]*\.[a-z]{2,}(?:/[\w.~-]+)+")
+
+
+def _registry_install(words: list[str]) -> bool:
+    """True for an install of packages named on the command line from a registry, such as
+    npm install --global fern-api@1.2 or pip install ruff==0.6, never one of a path, a
+    requirements file or the project in the working directory."""
+    words = [word.strip("'\"") for word in words]
+    if words[:3] in (["python", "-m", "pip"], ["python3", "-m", "pip"]):
+        words = ["pip", *words[3:]]
+    if len(words) < 3 or (words[0], words[1]) not in _INSTALLS:
+        return False
+    need, rest = _INSTALLS[(words[0], words[1])], words[2:]
+    if need == "global":
+        if not {"-g", "--global", "--location=global"} & set(rest):
+            return False
+    elif need in ("add", "install"):
+        if rest[0] != need:
+            return False
+        rest = rest[1:]
+    operands = []
+    for word in rest:
+        if word in _LOCAL_OPTIONS or word.split("=", 1)[0] in _LOCAL_OPTIONS:
+            return False
+        if word.startswith("-"):
+            continue
+        operands.append(word)
+    if not operands:
+        return False
+    for word in operands:
+        if words[0] == "go":
+            name, at, version = word.partition("@")
+            if not at or not version or not _GO_PACKAGE.fullmatch(name):
+                return False  # go install of a package in the working directory builds its code
+            continue
+        name = re.split(r"(?<=.)@|==|~=|!=|>=|<=|>|<", word, maxsplit=1)[0]
+        if not _PACKAGE.fullmatch(name) or re.search(r"(?:file|link|workspace|portal|git\+file):", word):
+            return False
+        version = word[len(name):]
+        if re.search(r"(?:^|[@=])(?:\.|/|~)", version):
+            return False  # name@./dir or name@file:… installs files from disk
+    return True
 
 
 def _unreadable(words: list[str]) -> bool:

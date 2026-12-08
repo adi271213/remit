@@ -39,7 +39,8 @@ def fixtures():
                        .replace("environment: ${{ matrix.target }}", "environment: ${{ vars.TARGET }}"))
     unresolved_head = unresolved_base.replace("runs-on: ${{ matrix.runner }}", "runs-on: ${{ matrix.alternate }}")
     cases = [
-        ("grants", base, grant, {"WF001", "WF005", "WF007"}, 6, "complete"),
+        # One WF005 for both jobs: the same runner change is reported once, listing each job.
+        ("grants", base, grant, {"WF001", "WF005", "WF007"}, 5, "complete"),
         ("association", association_base, association_head, {"WF008"}, 1, "complete"),
         ("unresolved-association", unresolved_base, unresolved_head, set(), 0, "incomplete"),
     ]
