@@ -47,7 +47,6 @@
     "analysis": "complete",
     "review": "suggested",
     "rules": [
-      "WF005",
       "WF005"
     ]
   },
@@ -69,7 +68,6 @@
     "analysis": "complete",
     "review": "suggested",
     "rules": [
-      "WF005",
       "WF005"
     ]
   },
@@ -99,7 +97,6 @@
     "analysis": "incomplete",
     "review": "suggested",
     "rules": [
-      "WF005",
       "WF005"
     ]
   },

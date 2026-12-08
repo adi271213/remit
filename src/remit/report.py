@@ -36,6 +36,9 @@ MAX_VALUE_CHARS = 240
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 SEVERITY_LABELS = {"high": "High, ungated", "medium": "Medium, mutable after approval",
                    "low": "Low, gated hardening"}
+# A WF010 rated medium waits for a check that can't be read (a needed job's output), not for a
+# person whose approval a mutable reference outlives.
+RULE_LABELS = {("WF010", "medium"): "Medium, gate not verified"}
 
 
 def by_severity(finding: dict) -> int:
@@ -43,8 +46,12 @@ def by_severity(finding: dict) -> int:
     return SEVERITY_ORDER.get(finding.get("severity"), 1)
 
 
+def severity_label(item) -> str | None:
+    return RULE_LABELS.get((item.get("rule"), item.get("severity"))) or SEVERITY_LABELS.get(item.get("severity"))
+
+
 def _message(item) -> str:
-    label = SEVERITY_LABELS.get(item.get("severity"))
+    label = severity_label(item)
     return f"{label}: {item['message']}" if label else item["message"]
 
 
@@ -106,10 +113,13 @@ def markdown(report: dict) -> str:
         lines = [f"## {title}", "", f"Audited: {_identity(report['head'])}", ""]
     else:
         lines = [f"## {title}", "", f"Base: {_identity(report['base'])}", f"Head: {_identity(report['head'])}", ""]
-    counts = {level: sum(item.get("severity") == level for item in report["findings"]) for level in SEVERITY_ORDER}
-    if any(counts.values()):
-        lines += ["Severity: " + ", ".join(f"{count} {SEVERITY_LABELS[level].lower()}"
-                                           for level, count in counts.items() if count), ""]
+    counts = {}
+    for item in sorted(report["findings"], key=by_severity):
+        label = severity_label(item) if item.get("severity") in SEVERITY_ORDER else None
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    if counts:
+        lines += ["Severity: " + ", ".join(f"{count} {label.lower()}" for label, count in counts.items()), ""]
     # One heading per workflow file, then one table per job (workflow-level first); ungated pull
     # request content first.
     files = {}

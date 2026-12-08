@@ -39,7 +39,7 @@ job claims, then the one in the most similarly named file.
 Supported scopes: `actions`, `artifact-metadata`, `attestations`, `checks`,
 `code-quality`, `contents`, `copilot-requests`, `deployments`, `discussions`,
 `id-token`, `issues`, `models`, `packages`, `pages`, `pull-requests`,
-`security-events`, `statuses`, `vulnerability-alerts`. An unknown scope or an
+`repository-projects`, `security-events`, `statuses`, `vulnerability-alerts`. An unknown scope or an
 invalid level is an error rather than being guessed at.
 
 When neither side declares permissions and no default is supplied, the same job
@@ -149,6 +149,34 @@ A change from a selection that couldn't be resolved (an expression) to
 GitHub-hosted labels only is quiet and complete: whatever ran before, nothing
 self-hosted or custom is introduced.
 
+**Expressions that pick a label.** A `runs-on` label or group written as one
+expression that chooses among literal labels, such as
+`${{ github.repository_owner != 'acme' && 'ubuntu-24.04' || 'acme-runner' }}`, is
+read as the set of labels it can pick (see [Matrices and
+expressions](#matrices-and-expressions)). Rewriting such an expression is then
+reported only when:
+
+- it can now pick a label that is not GitHub-hosted, or a group, that it
+  couldn't before; the finding names it (`Runner selection can now pick …`);
+- or a fork's pull request can now reach a label that is not GitHub-hosted. The
+  expression is read again for the runs a fork's pull request starts under the
+  workflow's `pull_request`, `pull_request_target`, `workflow_run` and
+  `issue_comment` triggers, and the labels each side can pick for them are
+  recorded in `before.forks` and `after.forks`. The job's `if:` is not read, so
+  this errs toward reporting.
+
+A change that only keeps forks off a custom runner, as when a clause
+`… head.repo.full_name != github.repository && 'ubuntu-24.04'` is added, is
+quiet. A property Remit can't know, such as `vars.RUNNER` or
+`needs.setup.outputs.runner`, is kept as an unknown label, shown as
+`${{ vars.runner }}`: the same unknown on both sides compares as the same
+value, with the assumption recorded, and a new one is reported and makes the
+analysis `incomplete`.
+
+**One finding per change.** When the same runner change is made to several jobs
+of a workflow, it is reported once, with the jobs named in the message and listed
+in `jobs`.
+
 ## WF007: environment change
 
 Reported when a job's `environment` name is added, removed or changed. Names are
@@ -187,7 +215,8 @@ didn't run before: an action or reusable workflow (`uses: owner/repo@ref`, or
 - a deployment `environment`.
 
 That code can use those privileges, so the finding lists them and asks for a
-review of the action and a full-SHA pin. Changing only the ref (`@v1` → `@v2`, or
+review of the action and, unless it is already pinned to a full commit SHA, a
+full-SHA pin. Changing only the ref (`@v1` → `@v2`, or
 to a SHA) is quiet, and so is changing only an image's tag or digest: images are
 compared by name without them (`node:20` and `node@sha256:…` are both `node`).
 Actions owned by `actions` or `github` are not reported. An image chosen by an
@@ -291,7 +320,22 @@ or one Remit can't tell is absent. Every later step is then read:
 - `actions/labeler`, `actions/first-interaction`, `actions/stale`,
   `amannn/action-semantic-pull-request` and the `actions-ecosystem` label
   actions only call the GitHub API, so a download in the workspace does not
-  make them count; one whose inputs name the download still does.
+  make them count; one whose inputs name the download still does;
+- an install of packages named on the command line from a registry
+  (`npm install --global some-cli@2.1.0`, `pnpm add -g`, `yarn global add`,
+  `pip install ruff==0.6.1`, `pipx install`, `uv tool install`,
+  `cargo install`, `go install module/path@version`, `gem install`) is not a
+  build tool run over the workspace, so a download in the workspace does not
+  make it count. An install from a path, a requirements or constraints file, a
+  `file:`, `link:` or `workspace:` spec, the project itself (`npm install`,
+  `pip install .`), or a name the step could have read from the download (a
+  variable, in a step that names the download) still counts;
+- under `$RUNNER_TEMP`, only a path that leads to the download counts as
+  naming it: `$RUNNER_TEMP` itself, a directory holding the download, or a path
+  inside it. A sibling such as `$RUNNER_TEMP/tool-venv` beside
+  `$RUNNER_TEMP/pr-event` does not, so `python3 -m venv "$RUNNER_TEMP/tool-venv"`
+  is quiet. `RUNNER_TEMP` read any other way (`os.environ['RUNNER_TEMP']`) still
+  counts.
 
 A download made inside a composite action is judged with the calling job's
 other steps around it. In `actions/github-script`, the written file may be named
@@ -341,6 +385,21 @@ whether the actions that follow execute or interpret the files.
 - `high`: content the pull request author can bring in without anyone
   approving it first. This is the pwn request; these findings come first in
   `remit audit` output and in the Markdown summary, and are SARIF `error`s.
+- `medium`: the job waits for a check Remit can't read: an output of a job it
+  needs that, with some value, keeps every run a fork's pull request starts
+  from running the job (`if: needs.pr-gate.outputs.opted-in != 'false'`), where
+  the needed job looks like an approval or label check by its name, the output's
+  name, the reusable workflow it calls and its inputs, or its steps' ids, names,
+  scripts and inputs (a word starting with `approv`, `label`, `gate`,
+  `permission`, `authoriz`, `opt-in`, `maintainer`, `collaborator`, `review` or
+  `ok-to-test`, so `preview` and `aggregate` don't count). How the output is computed is not read, so the check is named,
+  never trusted: the finding records it in `after.unverifiedGate` and asks the
+  reviewer to confirm it passes only once a maintainer has approved the exact
+  commit, and to pin the commit when the reference can move. It is a SARIF
+  `warning`, and the Markdown summary labels it `Medium, gate not verified`. A
+  paths filter or a build output is not such a check, and an output the
+  condition can't be stopped by (`always() || …`) is not either. Removing the
+  check is reported as a removed gate, `high`.
 - `low`: the job waits for a gate (a label, an environment approval, or a
   comment command from a checked commenter, as for WF011) and then brings in the
   approved, immutable commit (`head.sha`, `workflow_run.head_sha`). The code
@@ -349,8 +408,9 @@ whether the actions that follow execute or interpret the files.
   `after.gate`, and is a SARIF `note`. A gate that was removed or widened is
   `high` again.
 
-WF011 findings are `medium` (SARIF `warning`). Other rules have no `severity`
-field and stay SARIF `warning`s. Nothing is suppressed by severity.
+WF011 findings are `medium` (SARIF `warning`), labelled `Medium, mutable after
+approval`. Other rules have no `severity` field and stay SARIF `warning`s.
+Nothing is suppressed by severity.
 
 **One finding per job.** When a job brings in pull request content more than
 once (a checkout and a later `git fetch`, or a checkout and an artifact), it
@@ -367,6 +427,14 @@ it from an expression, says so in its WF010 or WF011 finding and records
 adding it to a checkout that was already reported is reported again. Without
 it, Remit still reports the checkout: older pinned releases don't refuse, and
 `ref:` alone doesn't show which release runs.
+
+A checkout that sets `allow-unsafe-pr-checkout` (to `true` or from an expression)
+and whose `ref:` is a value Remit can't follow (another job's or a step's output,
+an input, a `vars.` value, `fromJSON(…)`, or an environment variable not known to
+hold a fixed value) counts as checking out pull request content:
+the option matters only for a fork's pull request, so the step says that is what
+it checks out. Without the option, such a ref is not reported, and a ref Remit can
+read as the base (`github.sha`) is not reported with it either.
 
 A pull request reference is followed to where it is used through:
 
@@ -629,6 +697,15 @@ of exactly `${{ matrix.<field> }}` is resolved against the job's matrix if:
 Matrix field names are case-insensitive. Hyphens are allowed
 (`matrix.runner-name`). Two keys that differ only by case make the matrix
 unresolvable.
+
+A `runs-on` label or group that is one expression is also resolved when it picks
+among literal labels: `&&`, `||`, comparisons, `!` and the functions that return
+`true` or `false` are read, each value an `&&`/`||` chain can give is a label it
+can pick, and a condition that can't be decided gives both. A property whose
+value can't be known (`vars.RUNNER`, `inputs.runner`) is kept as that unknown
+label. A matrix field used inside a longer expression, and any other function
+(`format()`, `fromJSON()`), leave the selection unresolved. `environment` values
+are not resolved this way.
 
 Any other expression is unresolved. If an unresolved selector and its matrix are
 identical on both sides, they're assumed to select the same thing and this

@@ -14,6 +14,7 @@ import re
 import yaml
 
 from .checkouts import Checkout
+from .conditions import FORK_TRIGGERS, blocking_outputs
 from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
 from .artifacts import inline, stays_data
 from .shell import (dynamic_code, git_subcommands, shell_assignments, without_comments, without_data_heredocs,
@@ -658,6 +659,10 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
         repository = options.get("repository") if isinstance(options.get("repository"), str) else ""
         ref_taint, repository_taint = taint_of(ref, ctx), taint_of(repository, ctx)
         if not ref_taint and not repository_taint:
+            # allow-unsafe-pr-checkout only matters for a fork's pull request: with a ref this
+            # analysis can't read (a job or step output, an input), the step says it checks one out.
+            if unsafe_checkout(step) and _opaque_ref(ref, ctx):
+                return "checkout", " ".join(ref.split()), False
             return None
         if ref_taint:
             return "checkout", _shown(ref, ref_taint), ref_taint.mutable
@@ -979,6 +984,20 @@ def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
 # and CMakeLists.txt are build input.
 DOCUMENT = re.compile(r"(?:[\w.-]+/)*(?:[\w.-]+\.(?:md|markdown|rst|adoc)"
                       r"|README|LICENSE|COPYING|NOTICE|AUTHORS|CHANGELOG)", re.IGNORECASE)
+
+
+# Values a ref can be read from that this analysis does not see: outputs, inputs, variables.
+OPAQUE_REF = re.compile(r"\b(needs|steps|env|inputs|vars|jobs|fromjson)\b(?:\s*\.\s*([\w-]+))?", re.IGNORECASE)
+
+
+def _opaque_ref(ref: str, ctx: Context) -> bool:
+    """True when an expression in ref reads a value this analysis can't follow; an env variable
+    known to hold a fixed value (REF: main, or github.sha) is not one."""
+    for start, end in expression_spans(ref):
+        for match in OPAQUE_REF.finditer(ref[start:end]):
+            if match.group(1).casefold() != "env" or match.group(2) not in ctx.known:
+                return True
+    return False
 
 
 def unsafe_checkout(step: dict) -> str | None:
@@ -1575,6 +1594,40 @@ def gate(document: dict, job: dict, triggers: set[str]) -> str | None:
     # gate only when the job, or a job it needs, checks who wrote it.
     if "issue_comment" in triggers and any(_checks_commenter(item) for item in [job, *_needed(document, job)]):
         return "a comment command"
+    return None
+
+
+# Words that name an approval, label or permission check: in a needed job's name, step ids and
+# names, the reusable workflow it calls and its inputs, or the output a job waits on.
+# A word must start there (pr-gate, isMaintainer), so preview and aggregate are not review and gate.
+GATE_WORDS = re.compile(r"(?<![a-z])(?:approv|label|gate|gating|permission|authori[sz]|opt[-_ ]?in|maintainer"
+                        r"|collaborator|association|review|ok[-_]to[-_]test|safe[-_]to[-_]test)", re.IGNORECASE)
+
+
+def unverified_gate(document: dict, job: dict, triggers: set[str]) -> str | None:
+    """A check the job waits for that this analysis cannot read: an output of a job it needs, which
+    with some value keeps a fork's pull request out (needs.pr-gate.outputs.opted-in != 'false'), and
+    which by its name, the needed job's steps or the reusable workflow it calls looks like an approval
+    or label check. How the output is computed is not read, so the check is named, never trusted;
+    a paths filter or build matrix output is not a gate."""
+    needs = job.get("needs")
+    needs = [needs] if isinstance(needs, str) else needs if isinstance(needs, list) else []
+    needed = {n.casefold() for n in needs if isinstance(n, str)}
+    jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
+    by_name = {str(key).casefold(): value for key, value in jobs.items()}
+    for name, output in blocking_outputs(job.get("if"), triggers & set(FORK_TRIGGERS)):
+        other = by_name.get(name)
+        if name not in needed or not isinstance(other, dict):
+            continue
+        evidence = [name, output, other.get("uses"), *_strings(other.get("with"))]
+        if isinstance(other.get("with"), dict):
+            evidence.extend(str(key) for key in other["with"])
+        for step in _job_steps(other):
+            evidence.extend(str(step.get(key)) for key in ("id", "name", "run", "uses") if step.get(key))
+            evidence.extend(_strings(step.get("with")))  # a github-script body, an action's inputs
+        if any(isinstance(text, str) and GATE_WORDS.search(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text))
+               for text in evidence):
+            return f"job {name}'s {output} output (a check Remit can't verify)"
     return None
 
 
