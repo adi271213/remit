@@ -560,9 +560,12 @@ def _execution_text(runner: str | None, fetch=None) -> str:
     artifact = fetch is not None and fetch.kind == "artifact"
     keep = ""
     if artifact and fetch.apart:
+        # Unpacking is how an archive is read, so the advice is where to unpack it, not to leave it packed.
         keep = (" The download lands apart from the job's code, so it stays data while everything after it "
-                "only reads it: make sure nothing runs, sources, extracts or copies out of it, or hands it to "
-                "a program that might.")
+                "only reads it. Make sure nothing runs or sources it, hands it to a program that might, or "
+                "writes a value read from it to `$GITHUB_ENV`, `$GITHUB_PATH` or a step output that a later "
+                "script expands with `${{ }}`. Keep it, and anything unpacked or copied from it, outside the "
+                "workspace (for example under `$RUNNER_TEMP`).")
     elif artifact:
         place = ("`path: ${{ runner.temp }}/artifact`" if fetch.ref.casefold() in DOWNLOAD_ACTIONS
                  else "a directory under `$RUNNER_TEMP`")
