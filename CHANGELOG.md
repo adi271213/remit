@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 1.4.7 — 2026-12-09
 
 From running Remit 1.4.6 on 52 more open pull requests that move
 `pull_request_target` workflows to safer patterns. It reported 15 findings in
@@ -44,6 +44,15 @@ is the 74-case replay.
   same-repository check beside the event name), or when no pull request could
   start it (`github.event_name == 'push'`).
 
+Version 1.4.6 was not uploaded to PyPI. On PyPI this version follows 1.4.5
+and includes the 1.4.6 change.
+
+Recorded runs: CI on pull requests
+[#68](https://github.com/adi271213/remit/actions/runs/48376426800),
+[#70](https://github.com/adi271213/remit/actions/runs/48380474997),
+[#71](https://github.com/adi271213/remit/actions/runs/48382624679) and
+[#72](https://github.com/adi271213/remit/actions/runs/48387425817).
+
 ## Version 1.4.6 — 2026-12-09
 
 A job that a pull request moves into another workflow file already had its
@@ -62,6 +71,9 @@ are unchanged.
   is by exact secret name and by normalized `owner/repo[/path]` action target.
   Nothing is suppressed: a genuinely new secret or action, held by no removed
   job, is still reported as added.
+
+Published as a GitHub release only. It was not uploaded to PyPI, where this
+change arrives with 1.4.7.
 
 Recorded runs: [CI on pull request #65](https://github.com/adi271213/remit/actions/runs/48336143994).
 
