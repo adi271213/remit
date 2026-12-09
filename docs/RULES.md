@@ -403,12 +403,16 @@ finding names it and says what would make it dangerous: that step, or a tool it
 calls, running or loading a file from the artifact. Then it gives the fix for
 where the artifact is:
 
-- not apart from the job's code (the default destination is the workspace):
-  download it outside the workspace and read it from there, with
-  `path: ${{ runner.temp }}/artifact` as the example for
+- not apart from the job's code: download it outside the workspace and read it
+  from there, with `path: ${{ runner.temp }}/artifact` as the example for
   `actions/download-artifact` and `dawidd6/action-download-artifact`, and a
   directory under `$RUNNER_TEMP` for a script. A job that does this and only
-  reads the files is no longer reported;
+  reads the files is no longer reported. The finding first says what Remit
+  knows. A download action with no `path:` puts the artifact in the workspace.
+  For anything else it says it could not tell that the download lands apart:
+  the path may be one that is not apart, or one Remit can't read, such as an
+  earlier step's output or a `format()` call, which may already be outside the
+  workspace;
 - already apart: the finding says so, and that the artifact stays data while
   everything after it only reads it. It is reported because something after the
   download runs, sources, extracts or copies out of it, or is handed it in a way

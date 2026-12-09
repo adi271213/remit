@@ -892,6 +892,16 @@ def _download(steps: list, index: int, kind: str, selector: str, env: dict, code
     return walk, step_env, _download_places(walk, step, kind, selector, step_env)
 
 
+def default_destination(step: dict) -> bool:
+    """True when the step is a download action given no path:, which puts the artifact in the
+    workspace. A path this can't read is not that: where it lands is then unknown."""
+    uses = step.get("uses").strip().casefold() if isinstance(step.get("uses"), str) else ""
+    options = step.get("with") if isinstance(step.get("with"), dict) else {}
+    path = options.get("path")
+    return uses.startswith(("actions/download-artifact@", "dawidd6/action-download-artifact@")) \
+        and (path is None or (isinstance(path, str) and not path.strip()))
+
+
 def lands_apart(steps: list, index: int, kind: str, selector: str, env: dict, code=None) -> bool:
     """True when the download made by steps[index] lands apart from the job's code, whatever
     later steps do with it. stays_data() asks for this and for nothing later to run it, so a

@@ -16,7 +16,7 @@ import yaml
 from .checkouts import Checkout
 from .conditions import FORK_TRIGGERS, blocking_outputs
 from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
-from .artifacts import inline, lands_apart, stays_data
+from .artifacts import default_destination, inline, lands_apart, stays_data
 from .shell import (dynamic_code, git_subcommands, shell_assignments, without_comments, without_data_heredocs,
                     without_new_branch_names)
 from .sources import Snapshot, safe_relative
@@ -153,6 +153,9 @@ class Fetch:
     # A reported one that does is reported for what a later step may do with it. None when the
     # steps around the download can't be seen, and for other kinds.
     apart: bool | None = field(default=None, compare=False)
+    # For an artifact: True when a download action was given no path:, so the artifact is in the
+    # workspace. False for a path that is not apart or can't be read, and for other downloads.
+    default: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1454,7 +1457,8 @@ class LocalCode:
                     runners = (("the same script" + (f" (line {line})" if line else ""), None),)
                 fetches.append(Fetch(found[0], found[1], found[2], file, line, runners[0][0] if runners else None,
                                      runners, unsafe_checkout(step) if found[0] == "checkout" else None,
-                                     judged(lands_apart, index, *found[:2]) if found[0] == "artifact" else None))
+                                     judged(lands_apart, index, *found[:2]) if found[0] == "artifact" else None,
+                                     found[0] == "artifact" and default_destination(step)))
             if isinstance(step.get("uses"), str):
                 uses_line = _key(node, "uses")[0]
                 cache = cache_use(step)
