@@ -23,10 +23,13 @@ is the 74-case replay.
   it knows: with no `path:`, that the action puts the artifact in the
   workspace; otherwise, as for a path taken from an earlier step's output, that
   Remit could not tell that the download lands apart. When the download already
-  lands apart from the job's code, the finding says that instead, and that
-  nothing after it may run, source, extract or copy out of it. The severity and
-  the recorded `after` are unchanged, so a code scanning alert keeps its
-  fingerprint. Checkouts and fetches are worded as before.
+  lands apart from the job's code, the finding says that instead, lists what
+  may not be done with it, and says to keep it, and anything unpacked or copied
+  from it, outside the workspace: an archive unpacked with `unzip pr.zip` in
+  the workspace is reported, and the same archive unpacked under `$RUNNER_TEMP`
+  and read from there is not. The severity and the recorded `after` are
+  unchanged, so a code scanning alert keeps its fingerprint. Checkouts and
+  fetches are worded as before.
 - **WF003 no longer says a job stopped keeping forks out when it never did.**
   In a workflow with `pull_request_target` and `workflow_run` triggers, a
   condition such as `github.event_name == 'pull_request_target' && …` only
