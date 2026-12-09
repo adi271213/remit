@@ -29,10 +29,14 @@ is the 74-case replay.
   condition such as `github.event_name == 'pull_request_target' && …` only
   picks one of the triggers: forks' pull requests could start the job all
   along. Moving that job to `workflow_run` was reported as "no longer keeps out
-  pull requests from forks". It is now quiet. The move is still reported when the job kept
-  forks out of the trigger it ran on (a same-repository check beside the event
-  name), or when no pull request could start it (`github.event_name ==
-  'push'`).
+  pull requests from forks". It is now quiet when the move opens nothing. When
+  the job waited for a person (a required label, an environment approval, a
+  trusted commenter, or a check in a needed job) and the moved job waits for
+  none, the finding stays and says what was lost ("no longer waits for a
+  label"), with the same recorded `before` and `after`. The move is also still
+  reported when the job kept forks out of the trigger it ran on (a
+  same-repository check beside the event name), or when no pull request could
+  start it (`github.event_name == 'push'`).
 
 ## Version 1.4.6 — 2026-12-09
 

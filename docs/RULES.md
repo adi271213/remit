@@ -113,14 +113,20 @@ the API, since a fork's pull request runs its own copy of the triggering
 workflow.
 
 A condition that only picks one of the workflow's triggers is not a fork check
-when the trigger it picks runs the job for forks. In a workflow with
-`pull_request_target` and `workflow_run` triggers,
-`if: github.event_name == 'pull_request_target' && …` runs the job for every
-fork's pull request, so moving that job to `workflow_run` is not reported: it
-opens nothing. The same move is reported when the job kept forks out of the
-trigger it ran on (`github.event_name == 'pull_request_target' &&
-github.event.pull_request.head.repo.full_name == github.repository`), or when no
-pull request could start it at all (`github.event_name == 'push'`).
+when a fork's pull request could start the job through the trigger it picks. In
+a workflow with `pull_request_target` and `workflow_run` triggers,
+`if: github.event_name == 'pull_request_target' && …` lets a fork's pull request
+start the job like any other, so moving that job to `workflow_run` is not
+reported when it opens nothing. The move is reported when:
+
+- the job kept forks out of the trigger it ran on
+  (`github.event_name == 'pull_request_target' &&
+  github.event.pull_request.head.repo.full_name == github.repository`);
+- the job waited for a person there (a required label, an environment approval,
+  a comment from someone trusted, or a check in a needed job that Remit can't
+  verify) and the moved job waits for none. Forks as such were never kept out,
+  so the finding says what was lost: "no longer waits for a label";
+- no pull request could start it at all (`github.event_name == 'push'`).
 
 ## WF004: secret reference added
 
@@ -390,11 +396,12 @@ can write to the Actions cache of the branch the workflow runs on, which later
 trusted runs may restore. Without such a step it asks the reviewer to check
 whether the actions that follow execute or interpret the files.
 
-For a downloaded artifact the finding says how to keep it as data, since the job
-is the privileged half of a split and the pull request's code already runs under
-`pull_request`. It names the later script or local action and says what would
-make it dangerous: that step, or a tool it calls, running or loading a file from
-the artifact. Then it gives the fix for where the artifact is:
+For a downloaded artifact the finding says how to keep it as data. Such a job is
+usually the privileged half of a split, where the pull request's code already
+runs under `pull_request`. When a later script or local action is seen, the
+finding names it and says what would make it dangerous: that step, or a tool it
+calls, running or loading a file from the artifact. Then it gives the fix for
+where the artifact is:
 
 - not apart from the job's code (the default destination is the workspace):
   download it outside the workspace and read it from there, with

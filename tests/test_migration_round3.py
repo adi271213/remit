@@ -147,9 +147,22 @@ STEPS = ("    runs-on: ubuntu-latest\n    permissions:\n      pull-requests: wri
          "          GH_TOKEN: ${{ github.token }}\n")
 
 
-def intake(triggers, condition=""):
-    return ("on:\n" + triggers + "permissions: {}\njobs:\n  intake:\n"
-            + (f"    if: {condition}\n" if condition else "") + STEPS)
+LABEL = "contains(github.event.pull_request.labels.*.name, 'ok')"
+COMMENT = "  issue_comment:\n    types: [created]\n"
+MEMBER = ("github.event_name == 'issue_comment' && "
+          "contains(fromJSON('[\"OWNER\", \"MEMBER\"]'), github.event.comment.author_association)")
+ENVIRONMENT = "    environment: review\n"
+# A needed job whose output looks like a permission check: named in findings, never trusted.
+CHECK = "needs.permission-gate.outputs.allowed == 'true'"
+CHECKED = "    needs: permission-gate\n"
+GATE_JOB = ("  permission-gate:\n    runs-on: ubuntu-latest\n    outputs:\n"
+            "      allowed: ${{ steps.check.outputs.allowed }}\n    steps:\n"
+            "      - id: check\n        run: echo \"allowed=true\" >> \"$GITHUB_OUTPUT\"\n")
+
+
+def intake(triggers, condition="", keys="", jobs=""):
+    return ("on:\n" + triggers + "permissions: {}\njobs:\n" + jobs + "  intake:\n"
+            + (f"    if: {condition}\n" if condition else "") + keys + STEPS)
 
 
 def lost_fork_check(before, after):
@@ -160,17 +173,71 @@ def lost_fork_check(before, after):
 
 class JobsThatForksCouldAlreadyStart(unittest.TestCase):
     """A condition that only picked one of the workflow's triggers kept no forks out when the
-    trigger it picked ran the job for every fork. Moving that job to workflow_run opens nothing."""
+    trigger it picked ran the job for every fork. Moving that job to workflow_run opens nothing,
+    unless the job waited for a person there and no longer does."""
 
     def test_a_job_moved_off_pull_request_target_is_quiet(self):
+        # A label the job must not have lets every other pull request through: it is no gate.
         label = "!contains(github.event.pull_request.labels.*.name, 'triage')"
         for before, after in ((f"{ON_TARGET} && {label}", "needs.find.outputs.numbers != '[]'"),
                               (f"{ON_TARGET} && {label}", "github.event.workflow_run.conclusion == 'success'"),
-                              (ON_TARGET, ""),
-                              # A label is not a fork check, and a split's gates are not followed.
-                              (f"{ON_TARGET} && contains(github.event.pull_request.labels.*.name, 'ok')", "")):
+                              (ON_TARGET, "")):
             with self.subTest(before=before, after=after):
                 self.assertEqual(lost_fork_check(intake(TARGET + RUN, before), intake(RUN, after)), [])
+        # The same for a job any commenter could start.
+        self.assertEqual(lost_fork_check(intake(COMMENT + RUN, "github.event_name == 'issue_comment'"),
+                                         intake(RUN)), [])
+
+    def test_a_job_that_still_waits_for_a_person_is_quiet(self):
+        cases = {
+            "the same environment": (intake(TARGET + RUN, ON_TARGET, ENVIRONMENT), intake(RUN, "", ENVIRONMENT)),
+            "an environment in place of the label": (intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}"),
+                                                     intake(RUN, "", ENVIRONMENT)),
+            "the same check in a needed job": (intake(TARGET + RUN, f"{ON_TARGET} && {CHECK}", CHECKED, GATE_JOB),
+                                               intake(RUN, CHECK, CHECKED, GATE_JOB)),
+        }
+        for case, (before, after) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(lost_fork_check(before, after), [])
+
+    def test_a_job_that_waited_for_a_person_is_still_reported(self):
+        # Forks could start it, but only once someone let them. After the move anyone can, and
+        # the finding says what was lost: forks as such were never kept out.
+        labeled = "  pull_request_target:\n    types: [labeled]\n"
+        cases = {
+            "a label": (intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}"), intake(RUN)),
+            "a label, with another condition after": (
+                intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}"),
+                intake(RUN, "github.event.workflow_run.conclusion == 'success'")),
+            "a label event": (intake(labeled + RUN, ON_TARGET), intake(RUN)),
+            "environment approval": (intake(TARGET + RUN, ON_TARGET, ENVIRONMENT), intake(RUN)),
+            "a comment command": (intake(COMMENT + RUN, MEMBER), intake(RUN)),
+            "job permission-gate's allowed output (a check Remit can't verify)": (
+                intake(TARGET + RUN, f"{ON_TARGET} && {CHECK}", CHECKED, GATE_JOB),
+                intake(RUN, "", CHECKED, GATE_JOB)),
+        }
+        for case, (before, after) in cases.items():
+            with self.subTest(case=case):
+                found = lost_fork_check(before, after)
+                self.assertEqual(len(found), 1)
+                gate = "a label" if case.startswith("a label") else case
+                self.assertIn(f"Job intake runs on workflow_run and no longer waits for {gate}: its condition", found[0])
+                self.assertIn("Anyone who can open a pull request can now start it", found[0])
+                self.assertNotIn("keeps out pull requests from forks", found[0])
+
+    def test_a_lost_gate_keeps_the_evidence_it_had(self):
+        # Only the sentence changed: the recorded condition, and so the alert's fingerprint, did not.
+        before = intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}")
+        report = compare(Snapshot("base", {INTAKE: before}), Snapshot("head", {INTAKE: intake(RUN)}))
+        found = [f for f in report["findings"] if f["rule"] == "WF003" and f["job"]]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["before"], {"if": f"{ON_TARGET} && {LABEL}"})
+        self.assertEqual(found[0]["after"], {"trigger": ["workflow_run"], "if": None})
+
+    def test_a_fork_check_beside_a_label_is_reported_as_a_fork_check(self):
+        found = lost_fork_check(intake(TARGET + RUN, f"{ON_TARGET} && {SAME_REPO} && {LABEL}"), intake(RUN))
+        self.assertEqual(len(found), 1)
+        self.assertIn("no longer keeps out pull requests from forks", found[0])
 
     def test_the_trigger_can_be_picked_by_a_needed_job(self):
         def workflow(triggers, condition):
