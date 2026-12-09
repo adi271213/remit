@@ -566,8 +566,12 @@ def _execution_text(runner: str | None, fetch=None) -> str:
     elif artifact:
         place = ("`path: ${{ runner.temp }}/artifact`" if fetch.ref.casefold() in DOWNLOAD_ACTIONS
                  else "a directory under `$RUNNER_TEMP`")
-        keep = (f" If the job only reads the artifact, download it outside the workspace (for example {place}) "
-                "and read it from there as data.")
+        # Only a download action left on its default is known to be in the workspace: a path
+        # that can't be read may already be outside it.
+        where = ("With no `path:`, the action puts the artifact in the workspace." if fetch.default
+                 else "Remit could not tell that this download lands apart from the job's code.")
+        keep = (f" {where} If the job only reads the artifact, download it outside the workspace (for example "
+                f"{place}) and read it from there as data.")
     if runner is None:
         return ("Remit saw no later script or local action that runs it: check whether the actions "
                 "that follow execute or interpret these files, and if they do, move that work to the "

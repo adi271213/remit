@@ -23,6 +23,8 @@ RUN_ID = "run-id: ${{ github.event.workflow_run.id }}\n"
 TEMP = "${{ runner.temp }}/artifact"
 DATA_ADVICE = "download it outside the workspace (for example `path: ${{ runner.temp }}/artifact`)"
 APART = "The download lands apart from the job's code"
+IN_WORKSPACE = "With no `path:`, the action puts the artifact in the workspace."
+NOT_PLACED = "Remit could not tell that this download lands apart from the job's code."
 OLD_ADVICE = "Run pull request code under the pull_request trigger instead."
 
 
@@ -98,16 +100,41 @@ class ArtifactHandOffAdvice(unittest.TestCase):
         self.assertIn(DATA_ADVICE, other_action["message"])
         script = ('      - run: gh run download "${{ github.event.workflow_run.id }}" --name report\n'
                   "        env:\n          GH_TOKEN: ${{ github.token }}\n      - run: cat report.md\n")
-        self.assertIn("download it outside the workspace (for example a directory under `$RUNNER_TEMP`)",
-                      only(script)["message"])
+        self.assertIn(NOT_PLACED + " If the job only reads the artifact, download it outside the workspace "
+                      "(for example a directory under `$RUNNER_TEMP`)", only(script)["message"])
         self.assertNotIn("path:", only(script)["message"])
+
+    def test_only_a_download_left_on_its_default_is_said_to_be_in_the_workspace(self):
+        for action in ("actions/download-artifact@v5", "dawidd6/action-download-artifact@v6"):
+            with self.subTest(action=action):
+                message = only(download(action=action) + "      - run: head -n1 pr-number\n")["message"]
+                self.assertIn(IN_WORKSPACE + " If the job only reads the artifact, " + DATA_ADVICE, message)
+                self.assertNotIn(NOT_PLACED, message)
+
+    def test_a_path_that_cannot_be_read_is_not_said_to_be_in_the_workspace(self):
+        # Each of these may already be outside the workspace: the finding says what Remit knows.
+        made = "      - id: tmp\n        run: echo \"dir=$(mktemp -d)\" >> \"$GITHUB_OUTPUT\"\n"
+        read = "      - run: head -n1 \"$DIR/pr-number\"\n        env:\n          DIR: ${{ steps.tmp.outputs.dir }}\n"
+        cases = {
+            "an earlier step's output": made + download("${{ steps.tmp.outputs.dir }}") + read,
+            "a path an expression builds": download("${{ format('{0}/artifact', runner.temp) }}")
+            + '      - run: head -n1 "$RUNNER_TEMP/artifact/pr-number"\n',
+            "a directory tools read on their own": download(".github/data") + "      - run: head -n1 .github/data/pr-number\n",
+        }
+        for case, steps in cases.items():
+            with self.subTest(case=case):
+                message = only(steps)["message"]
+                self.assertIn(NOT_PLACED + " If the job only reads the artifact, " + DATA_ADVICE, message)
+                self.assertNotIn(IN_WORKSPACE, message)
+        # The path from the example is one it can read.
+        self.assertEqual(wf010(download(TEMP) + '      - run: head -n1 "$RUNNER_TEMP/artifact/pr-number"\n'), [])
 
     def test_a_download_inside_a_composite_action_is_judged_with_the_job_around_it(self):
         action = ("name: Fetch\nruns:\n  using: composite\n  steps:\n    - uses: actions/download-artifact@v5\n"
                   "      with:\n        name: report\nPATH        " + RUN_ID)
         call = "      - uses: ./.github/actions/fetch\n"
         in_workspace = only(call + "      - run: cat report.md\n", {ACTION: action.replace("PATH", "")})
-        self.assertIn(DATA_ADVICE, in_workspace["message"])
+        self.assertIn(IN_WORKSPACE + " If the job only reads the artifact, " + DATA_ADVICE, in_workspace["message"])
         apart = action.replace("PATH", f"        path: {TEMP}\n")
         run = only(call + '      - run: bash "$RUNNER_TEMP/artifact/run.sh"\n', {ACTION: apart})
         self.assertIn(APART, run["message"])

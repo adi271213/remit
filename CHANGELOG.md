@@ -19,11 +19,14 @@ is the 74-case replay.
   fix: download the artifact outside the workspace and read it from there, with
   `path: ${{ runner.temp }}/artifact` as the example for the download actions
   and a directory under `$RUNNER_TEMP` for a script. A job that does so and
-  only reads the files is not reported. When the download already lands apart
-  from the job's code, the finding says that instead, and that nothing after it
-  may run, source, extract or copy out of it. The severity and the recorded
-  `after` are unchanged, so a code scanning alert keeps its fingerprint.
-  Checkouts and fetches are worded as before.
+  only reads the files is not reported. Before the advice the finding says what
+  it knows: with no `path:`, that the action puts the artifact in the
+  workspace; otherwise, as for a path taken from an earlier step's output, that
+  Remit could not tell that the download lands apart. When the download already
+  lands apart from the job's code, the finding says that instead, and that
+  nothing after it may run, source, extract or copy out of it. The severity and
+  the recorded `after` are unchanged, so a code scanning alert keeps its
+  fingerprint. Checkouts and fetches are worded as before.
 - **WF003 no longer says a job stopped keeping forks out when it never did.**
   In a workflow with `pull_request_target` and `workflow_run` triggers, a
   condition such as `github.event_name == 'pull_request_target' && …` only
