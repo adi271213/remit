@@ -412,6 +412,30 @@ WF011 findings are `medium` (SARIF `warning`), labelled `Medium, mutable after
 approval`. Other rules have no `severity` field and stay SARIF `warning`s.
 Nothing is suppressed by severity.
 
+**Platform mitigations (late 2026).** Two GitHub changes narrow when a WF010
+finding is reachable in practice. They change what to weigh when triaging a
+finding, not what Remit reports or the severity it assigns:
+
+- GitHub blocks the `pull_request_target` event on **public** repositories by
+  default (enforcement began 2 December 2026). Such a workflow runs on a public
+  repository only after an owner adds an Actions event policy that allows the
+  event. Private and internal repositories are exempt, and the block does not
+  cover `workflow_run` or `issue_comment`. So a `high` finding on a public
+  `pull_request_target` workflow is exploitable only once the repository has
+  opted the event back in — which the repositories that depend on it have done.
+- GitHub's cache service refuses cache writes from a `pull_request_target`-
+  triggered run (the reservation fails with `token has no writable scopes`). The
+  cache-poisoning escalation this rule notes — pull request code writing to the
+  Actions cache of the branch the workflow runs on, for a later trusted run to
+  restore — does not apply for that trigger on current GitHub.
+
+Neither change removes the core risk the rule is about: a job that runs a pull
+request's code with the base repository's secrets and a writable `GITHUB_TOKEN`
+can still read those secrets out and act through the API. Severities are
+unchanged; these notes only bound real-world exploitability. Platform behaviour
+can change and may vary by plan or configuration, so confirm it for the
+repository in hand rather than assuming it.
+
 **One finding per job.** When a job brings in pull request content more than
 once (a checkout and a later `git fetch`, or a checkout and an artifact), it
 gets one WF010 finding. The most severe source leads, then the first by line;
