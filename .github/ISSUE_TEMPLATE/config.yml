@@ -1,0 +1,10 @@
+# Routes the "New issue" chooser. The trial-feedback and bug-report forms stay;
+# security reports go to private advisories, never a public issue.
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/adi271213/remit/security/advisories/new
+    about: Report vulnerabilities privately. Please do not open a public issue for them.
+  - name: What Remit flags and how to install it
+    url: https://github.com/adi271213/remit/blob/main/docs/RULES.md
+    about: The rule reference and setup guide, if your question is answered there.
