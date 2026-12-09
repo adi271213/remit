@@ -53,6 +53,6 @@ jobs:
           fi
       - name: Report privilege changes
         # Pin to a reviewed full commit SHA; tags can move.
-        uses: adi271213/remit@a1ea3551f011c1d9520f5f3023f24a0708ade1cd # v1.4.5
+        uses: adi271213/remit@743dc8ae5658f43aaedf03bd49361f6f32ba1f14 # v1.4.6
         with:
           mode: advisory

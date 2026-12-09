@@ -19,6 +19,8 @@ are unchanged.
   Nothing is suppressed: a genuinely new secret or action, held by no removed
   job, is still reported as added.
 
+Recorded runs: [CI on pull request #65](https://github.com/adi271213/remit/actions/runs/48336143994).
+
 ## Version 1.4.5 — 2026-12-08
 
 From running Remit 1.4.4 on 36 more open pull requests that move
