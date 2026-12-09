@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+From running Remit 1.4.6 on 52 more open pull requests that move
+`pull_request_target` workflows to safer patterns. It reported 15 findings in
+nine of them. Two described a migration done the recommended way wrongly: a
+`workflow_run` job that only reads an artifact was told to run pull request
+code under `pull_request`, and a job that forks' pull requests had always
+started was said to have stopped keeping them out. The first is reworded and
+the second is no longer reported. The other 13 findings are the same, and so
+is the 74-case replay.
+
+- **WF010 says how to keep a downloaded artifact as data.** For an artifact
+  from the triggering run the finding ended "Run pull request code under the
+  pull_request trigger instead", which the privileged half of a split already
+  does. It now says what would make the later step dangerous (that step, or a
+  tool it calls, running or loading a file from the artifact) and gives the
+  fix: download the artifact outside the workspace and read it from there, with
+  `path: ${{ runner.temp }}/artifact` as the example for the download actions
+  and a directory under `$RUNNER_TEMP` for a script. A job that does so and
+  only reads the files is not reported. When the download already lands apart
+  from the job's code, the finding says that instead, and that nothing after it
+  may run, source, extract or copy out of it. The severity and the recorded
+  `after` are unchanged, so a code scanning alert keeps its fingerprint.
+  Checkouts and fetches are worded as before.
+- **WF003 no longer says a job stopped keeping forks out when it never did.**
+  In a workflow with `pull_request_target` and `workflow_run` triggers, a
+  condition such as `github.event_name == 'pull_request_target' && …` only
+  picks one of the triggers: forks' pull requests could start the job all
+  along. Moving that job to `workflow_run` was reported as "no longer keeps out
+  pull requests from forks". It is now quiet. The move is still reported when the job kept
+  forks out of the trigger it ran on (a same-repository check beside the event
+  name), or when no pull request could start it (`github.event_name ==
+  'push'`).
+
 ## Version 1.4.6 — 2026-12-09
 
 A job that a pull request moves into another workflow file already had its

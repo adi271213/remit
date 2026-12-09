@@ -16,7 +16,7 @@ import yaml
 from .checkouts import Checkout
 from .conditions import FORK_TRIGGERS, blocking_outputs
 from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
-from .artifacts import inline, stays_data
+from .artifacts import inline, lands_apart, stays_data
 from .shell import (dynamic_code, git_subcommands, shell_assignments, without_comments, without_data_heredocs,
                     without_new_branch_names)
 from .sources import Snapshot, safe_relative
@@ -149,6 +149,10 @@ class Fetch:
     runners: tuple = field(default=(), compare=False)
     # actions/checkout's allow-unsafe-pr-checkout: "true", "expression" (set by one), or None.
     unsafe: str | None = field(default=None, compare=False)
+    # For an artifact: whether the download lands apart from the job's code (see artifacts.py).
+    # A reported one that does is reported for what a later step may do with it. None when the
+    # steps around the download can't be seen, and for other kinds.
+    apart: bool | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1402,16 +1406,21 @@ class LocalCode:
         if not isinstance(steps, list):
             return
 
-        def stays(index, kind, selector):
+        def judged(test, index, kind, selector):
+            """test (stays_data or lands_apart) for the download made by steps[index], read with
+            the job's other steps around it; None when those can't be seen."""
             if job_steps:
-                return stays_data(steps, index, kind, selector, self._env, self)
+                return test(steps, index, kind, selector, self._env, self)
             if frame is not None:
                 caller_steps, at, owner, document = frame
                 inner = inline(owner, document)
                 if inner is not None and len(inner) == len(steps):
-                    return stays_data(caller_steps[:at] + inner + caller_steps[at + 1:], at + index, kind, selector,
-                                      self._env, self)
-            return False
+                    return test(caller_steps[:at] + inner + caller_steps[at + 1:], at + index, kind, selector,
+                                self._env, self)
+            return None
+
+        def stays(index, kind, selector):
+            return bool(judged(stays_data, index, kind, selector))
         sequence = f"{file}|" if sequence is None else sequence
         signatures = None  # computed when the list turns out to hold a checkout
         nodes = steps_node.value if isinstance(steps_node, yaml.nodes.SequenceNode) else []
@@ -1444,7 +1453,8 @@ class LocalCode:
                 if found[0] == "script" and _runs_more(step.get("run")):
                     runners = (("the same script" + (f" (line {line})" if line else ""), None),)
                 fetches.append(Fetch(found[0], found[1], found[2], file, line, runners[0][0] if runners else None,
-                                     runners, unsafe_checkout(step) if found[0] == "checkout" else None))
+                                     runners, unsafe_checkout(step) if found[0] == "checkout" else None,
+                                     judged(lands_apart, index, *found[:2]) if found[0] == "artifact" else None))
             if isinstance(step.get("uses"), str):
                 uses_line = _key(node, "uses")[0]
                 cache = cache_use(step)

@@ -112,6 +112,16 @@ follow. Review that the privileged half checks the pull request again through
 the API, since a fork's pull request runs its own copy of the triggering
 workflow.
 
+A condition that only picks one of the workflow's triggers is not a fork check
+when the trigger it picks runs the job for forks. In a workflow with
+`pull_request_target` and `workflow_run` triggers,
+`if: github.event_name == 'pull_request_target' && …` runs the job for every
+fork's pull request, so moving that job to `workflow_run` is not reported: it
+opens nothing. The same move is reported when the job kept forks out of the
+trigger it ran on (`github.event_name == 'pull_request_target' &&
+github.event.pull_request.head.repo.full_name == github.repository`), or when no
+pull request could start it at all (`github.event_name == 'push'`).
+
 ## WF004: secret reference added
 
 For each job, the tool collects secret references from `${{ }}` expressions in
@@ -379,6 +389,27 @@ it names that step and records it as `runBy`. Only then does it add that the cod
 can write to the Actions cache of the branch the workflow runs on, which later
 trusted runs may restore. Without such a step it asks the reviewer to check
 whether the actions that follow execute or interpret the files.
+
+For a downloaded artifact the finding says how to keep it as data, since the job
+is the privileged half of a split and the pull request's code already runs under
+`pull_request`. It names the later script or local action and says what would
+make it dangerous: that step, or a tool it calls, running or loading a file from
+the artifact. Then it gives the fix for where the artifact is:
+
+- not apart from the job's code (the default destination is the workspace):
+  download it outside the workspace and read it from there, with
+  `path: ${{ runner.temp }}/artifact` as the example for
+  `actions/download-artifact` and `dawidd6/action-download-artifact`, and a
+  directory under `$RUNNER_TEMP` for a script. A job that does this and only
+  reads the files is no longer reported;
+- already apart: the finding says so, and that the artifact stays data while
+  everything after it only reads it. It is reported because something after the
+  download runs, sources, extracts or copies out of it, or is handed it in a way
+  Remit can't read.
+
+The severity and the recorded `after` are the same in both cases. Checkouts and
+fetches are worded as before: with a step seen running the content, the finding
+ends "Run pull request code under the pull_request trigger instead."
 
 **Severity.** Every WF010 finding carries `severity`:
 

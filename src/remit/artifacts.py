@@ -881,6 +881,24 @@ def _download_places(walk: _Walk, step: dict, kind: str, selector: str, env: dic
     return None
 
 
+def _download(steps: list, index: int, kind: str, selector: str, env: dict, code=None):
+    """(the walk, the downloading step's environment, what _download_places() finds) for the
+    download made by steps[index], with the checkouts made before it."""
+    earlier = [s for s in steps[:index] if isinstance(s, dict) and _checkout_path(s) is not None]
+    walk = _Walk([_checkout_path(s) for s in earlier], dict(env), code,
+                 [_checkout_path(s) for s in earlier if not _checkout_own(s)])
+    step = steps[index]
+    step_env = {**walk.env, **_env_values(step.get("env"))}
+    return walk, step_env, _download_places(walk, step, kind, selector, step_env)
+
+
+def lands_apart(steps: list, index: int, kind: str, selector: str, env: dict, code=None) -> bool:
+    """True when the download made by steps[index] lands apart from the job's code, whatever
+    later steps do with it. stays_data() asks for this and for nothing later to run it, so a
+    download that is reported either does not land apart, or does and may be run afterwards."""
+    return _download(steps, index, kind, selector, env, code)[2] is not None
+
+
 def stays_data(steps: list, index: int, kind: str, selector: str, env: dict, code=None) -> bool:
     """True when the artifact downloaded by steps[index] lands apart from the job's code and no
     later step (or later command of the same script) can run it.
@@ -889,12 +907,8 @@ def stays_data(steps: list, index: int, kind: str, selector: str, env: dict, cod
     it does not have is apart even inside a checkout of it. It has composite_action(path) -> the
     parsed action.yml or None, and present(path) -> True, False or None.
     """
-    earlier = [s for s in steps[:index] if isinstance(s, dict) and _checkout_path(s) is not None]
-    walk = _Walk([_checkout_path(s) for s in earlier], dict(env), code,
-                 [_checkout_path(s) for s in earlier if not _checkout_own(s)])
+    walk, step_env, found = _download(steps, index, kind, selector, env, code)
     step = steps[index]
-    step_env = {**walk.env, **_env_values(step.get("env"))}
-    found = _download_places(walk, step, kind, selector, step_env)
     if found is None:
         return False
     places, rest, cwd, script = found

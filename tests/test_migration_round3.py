@@ -1,0 +1,211 @@
+"""Regressions from scanning a third round of pull_request_target migration pull requests.
+
+Two findings misdescribed a migration that was done the recommended way: a workflow_run job
+that only reads an artifact was told to run pull request code under pull_request, and a job
+that forks could always start was said to have stopped keeping them out. Each fix has
+neighbours that must still be reported, and the artifact advice is checked by following it.
+"""
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from remit.sarif import sarif
+from remit.scan import compare
+from remit.sources import Snapshot
+
+WF = ".github/workflows/comment.yml"
+ACTION = ".github/actions/fetch/action.yml"
+JOB = ("on:\n  workflow_run:\n    workflows: [Build]\n    types: [completed]\npermissions: {}\njobs:\n"
+       "  comment:\n    runs-on: ubuntu-latest\n    permissions:\n      pull-requests: write\n    steps:\n")
+RUN_ID = "run-id: ${{ github.event.workflow_run.id }}\n"
+TEMP = "${{ runner.temp }}/artifact"
+DATA_ADVICE = "download it outside the workspace (for example `path: ${{ runner.temp }}/artifact`)"
+APART = "The download lands apart from the job's code"
+OLD_ADVICE = "Run pull request code under the pull_request trigger instead."
+
+
+def download(path=None, action="actions/download-artifact@v5"):
+    return (f"      - uses: {action}\n        with:\n          name: report\n"
+            + (f"          path: {path}\n" if path else "") + "          " + RUN_ID
+            + "          github-token: ${{ github.token }}\n")
+
+
+def wf010(steps, others=None):
+    """The WF010 findings for a new workflow_run workflow whose job has these steps."""
+    others = dict(others or {})
+
+    def exists(path):
+        return any(name == path or name.startswith(path.rstrip("/") + "/") for name in (WF, *others))
+    head = Snapshot("head", {WF: JOB + steps}, read=others.get, present=exists)
+    return [f for f in compare(Snapshot("base", {}), head)["findings"] if f["rule"] == "WF010"]
+
+
+def only(steps, others=None):
+    found = wf010(steps, others)
+    assert len(found) == 1, found
+    return found[0]
+
+
+class ArtifactHandOffAdvice(unittest.TestCase):
+    """WF010 for a downloaded artifact says how to keep it as data. The job is the privileged
+    half of a split, so "run pull request code under pull_request" is not advice it can use."""
+
+    def test_an_artifact_unpacked_in_the_workspace_is_told_where_to_put_it(self):
+        found = only(download() + "      - run: head -n1 pr-number\n")
+        message = found["message"]
+        self.assertIn("A script (line 17) runs after it: if that step, or a tool it calls, runs or loads a file "
+                      "from the artifact, pull request code runs with those permissions", message)
+        self.assertIn("Actions cache", message)
+        self.assertIn(DATA_ADVICE + " and read it from there as data.", message)
+        self.assertTrue(message.endswith("Anything that has to run pull request files belongs under the "
+                                         "pull_request trigger."))
+        for old in (OLD_ADVICE, "which can execute pull request files", APART):
+            self.assertNotIn(old, message)
+        self.assertEqual(found["severity"], "high")
+
+    def test_following_the_advice_is_quiet(self):
+        # The fix the message names, applied: the same job, reading the artifact from $RUNNER_TEMP.
+        self.assertEqual(wf010(download(TEMP) + '      - run: head -n1 "$RUNNER_TEMP/artifact/pr-number"\n'), [])
+        comment = ("      - uses: thollander/actions-comment-pull-request@v3\n        with:\n"
+                   f"          file-path: {TEMP}/comment.md\n")
+        self.assertEqual(wf010(download(TEMP) + comment), [])
+
+    def test_an_artifact_kept_apart_is_not_told_to_move_it(self):
+        found = only(download(TEMP) + '      - run: bash "$RUNNER_TEMP/artifact/run.sh"\n')
+        self.assertIn("A script (line 18) runs after it: if that step, or a tool it calls, runs or loads",
+                      found["message"])
+        self.assertIn(APART + ", so it stays data while everything after it only reads it", found["message"])
+        for other in (DATA_ADVICE, OLD_ADVICE):
+            self.assertNotIn(other, found["message"])
+        self.assertEqual(found["severity"], "high")
+
+    def test_without_a_later_script_it_still_names_the_fix(self):
+        found = only(download() + "      - uses: owner/render@v1\n")
+        self.assertIn("Remit saw no later script or local action that runs it", found["message"])
+        self.assertTrue(found["message"].endswith(DATA_ADVICE + " and read it from there as data."))
+        for claim in ("pull request code runs", "Actions cache"):
+            self.assertNotIn(claim, found["message"])
+        self.assertNotIn("runBy", found["after"])
+        handed = only(download(TEMP) + "      - uses: owner/render@v1\n        with:\n"
+                      f"          file: {TEMP}/report.md\n")
+        self.assertIn(APART, handed["message"])
+        self.assertNotIn(DATA_ADVICE, handed["message"])
+
+    def test_the_example_fits_how_the_artifact_is_downloaded(self):
+        other_action = only(download(action="dawidd6/action-download-artifact@v6") + "      - run: cat report.md\n")
+        self.assertIn(DATA_ADVICE, other_action["message"])
+        script = ('      - run: gh run download "${{ github.event.workflow_run.id }}" --name report\n'
+                  "        env:\n          GH_TOKEN: ${{ github.token }}\n      - run: cat report.md\n")
+        self.assertIn("download it outside the workspace (for example a directory under `$RUNNER_TEMP`)",
+                      only(script)["message"])
+        self.assertNotIn("path:", only(script)["message"])
+
+    def test_a_download_inside_a_composite_action_is_judged_with_the_job_around_it(self):
+        action = ("name: Fetch\nruns:\n  using: composite\n  steps:\n    - uses: actions/download-artifact@v5\n"
+                  "      with:\n        name: report\nPATH        " + RUN_ID)
+        call = "      - uses: ./.github/actions/fetch\n"
+        in_workspace = only(call + "      - run: cat report.md\n", {ACTION: action.replace("PATH", "")})
+        self.assertIn(DATA_ADVICE, in_workspace["message"])
+        apart = action.replace("PATH", f"        path: {TEMP}\n")
+        run = only(call + '      - run: bash "$RUNNER_TEMP/artifact/run.sh"\n', {ACTION: apart})
+        self.assertIn(APART, run["message"])
+        self.assertNotIn(DATA_ADVICE, run["message"])
+        self.assertEqual(wf010(call + '      - run: cat "$RUNNER_TEMP/artifact/report.md"\n', {ACTION: apart}), [])
+
+    def test_a_checkout_keeps_its_wording(self):
+        checkout = ("      - uses: actions/checkout@v4\n        with:\n"
+                    "          ref: ${{ github.event.workflow_run.head_sha }}\n      - run: make\n")
+        message = only(checkout)["message"]
+        self.assertIn("A script (line 15) runs after it, which can execute pull request files", message)
+        self.assertTrue(message.endswith(OLD_ADVICE))
+        self.assertNotIn("artifact", message)
+
+    def test_the_finding_is_the_same_finding(self):
+        # Only the message changed: the recorded evidence, and so the code scanning alert, did not.
+        found = only(download() + "      - run: head -n1 pr-number\n")
+        self.assertEqual(found["after"], {"kind": "artifact", "ref": "actions/download-artifact",
+                                          "triggers": ["workflow_run"], "privileges": ["pull-requests: write"],
+                                          "runBy": "a script (line 17)"})
+        moved = only("      - run: echo start\n" + download() + "      - run: head -n1 pr-number\n")
+
+        def fingerprint(finding):
+            report = {"findings": [finding], "diagnostics": [], "analysis": "complete", "base": None, "head": None}
+            return sarif(report)["runs"][0]["results"][0]["partialFingerprints"]
+        self.assertEqual(fingerprint(found), fingerprint(moved))
+
+
+INTAKE = ".github/workflows/intake.yml"
+TARGET = "  pull_request_target:\n    types: [opened]\n"
+RUN = "  workflow_run:\n    workflows: [PR event]\n    types: [completed]\n"
+PUSH = "  push:\n    branches: [main]\n"
+SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+ON_TARGET = "github.event_name == 'pull_request_target'"
+STEPS = ("    runs-on: ubuntu-latest\n    permissions:\n      pull-requests: write\n    steps:\n"
+         "      - run: gh pr edit \"$N\" --add-label triage\n        env:\n          N: ${{ github.event.number }}\n"
+         "          GH_TOKEN: ${{ github.token }}\n")
+
+
+def intake(triggers, condition=""):
+    return ("on:\n" + triggers + "permissions: {}\njobs:\n  intake:\n"
+            + (f"    if: {condition}\n" if condition else "") + STEPS)
+
+
+def lost_fork_check(before, after):
+    """The job-level WF003 messages for a change to the intake workflow."""
+    report = compare(Snapshot("base", {INTAKE: before}), Snapshot("head", {INTAKE: after}))
+    return [f["message"] for f in report["findings"] if f["rule"] == "WF003" and f["job"]]
+
+
+class JobsThatForksCouldAlreadyStart(unittest.TestCase):
+    """A condition that only picked one of the workflow's triggers kept no forks out when the
+    trigger it picked ran the job for every fork. Moving that job to workflow_run opens nothing."""
+
+    def test_a_job_moved_off_pull_request_target_is_quiet(self):
+        label = "!contains(github.event.pull_request.labels.*.name, 'triage')"
+        for before, after in ((f"{ON_TARGET} && {label}", "needs.find.outputs.numbers != '[]'"),
+                              (f"{ON_TARGET} && {label}", "github.event.workflow_run.conclusion == 'success'"),
+                              (ON_TARGET, ""),
+                              # A label is not a fork check, and a split's gates are not followed.
+                              (f"{ON_TARGET} && contains(github.event.pull_request.labels.*.name, 'ok')", "")):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(lost_fork_check(intake(TARGET + RUN, before), intake(RUN, after)), [])
+
+    def test_the_trigger_can_be_picked_by_a_needed_job(self):
+        def workflow(triggers, condition):
+            return ("on:\n" + triggers + "permissions: {}\njobs:\n  pick:\n" + condition
+                    + "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  intake:\n    needs: pick\n" + STEPS)
+        self.assertEqual(lost_fork_check(workflow(TARGET + RUN, f"    if: {ON_TARGET}\n"), workflow(RUN, "")), [])
+
+    def test_a_job_that_kept_forks_out_of_its_own_trigger_is_still_reported(self):
+        # pull_request_target ran it for this repository's pull requests only; workflow_run runs it for all.
+        found = lost_fork_check(intake(TARGET + RUN, f"{ON_TARGET} && {SAME_REPO}"), intake(RUN))
+        self.assertEqual(len(found), 1)
+        self.assertIn("no longer keeps out pull requests from forks", found[0])
+        self.assertIn("Anyone who can open a pull request can now start it", found[0])
+
+    def test_a_job_no_pull_request_could_start_is_still_reported(self):
+        # Beside a push trigger the same kind of condition did keep every pull request out.
+        found = lost_fork_check(intake(PUSH + RUN, "github.event_name == 'push'"), intake(PUSH + RUN))
+        self.assertEqual(len(found), 1)
+        self.assertIn("no longer keeps out pull requests from forks: its condition `github.event_name == 'push'` "
+                      "was removed", found[0])
+
+    def test_a_fork_check_removed_in_place_is_still_reported(self):
+        for triggers in ("  pull_request:\n    types: [opened]\n", TARGET):
+            with self.subTest(triggers=triggers):
+                found = lost_fork_check(intake(triggers, SAME_REPO), intake(TARGET))
+                self.assertEqual(len(found), 1)
+                self.assertIn("no longer keeps out pull requests from forks", found[0])
+
+    def test_a_fork_check_beside_an_open_trigger_is_still_reported(self):
+        # Comments from anyone always started it; the fork check was on its pull_request_target runs.
+        both = "  issue_comment:\n" + TARGET
+        found = lost_fork_check(intake(both, f"github.event_name == 'issue_comment' || {SAME_REPO}"), intake(TARGET))
+        self.assertEqual(len(found), 1)
+        self.assertIn("runs on pull_request_target and no longer keeps out pull requests from forks", found[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
