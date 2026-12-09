@@ -1,5 +1,24 @@
 # Changelog
 
+## Version 1.4.6 — 2026-12-09
+
+A job that a pull request moves into another workflow file already had its
+WF001 permission findings worded as moved rather than added. Its secret
+references (WF004) and the third-party actions it runs (WF009) did not: a job
+moved into a new file re-reported every secret it forwards and every action it
+runs as newly introduced, which on a real `pull_request_target` →
+`workflow_run` split was most of the findings for the moved job. Other results
+are unchanged.
+
+- **Moved secrets and actions read as moved, not added (WF004, WF009).** When a
+  privileged job leaves one file and a new job elsewhere references a secret it
+  held (WF004) or runs a third-party action it held (WF009), the finding is
+  reworded to say the access looks moved and names the job it moved from
+  (`movedFrom`), as WF001 already does for a moved job's permissions. Matching
+  is by exact secret name and by normalized `owner/repo[/path]` action target.
+  Nothing is suppressed: a genuinely new secret or action, held by no removed
+  job, is still reported as added.
+
 ## Version 1.4.5 — 2026-12-08
 
 From running Remit 1.4.4 on 36 more open pull requests that move
