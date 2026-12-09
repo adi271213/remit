@@ -153,6 +153,65 @@ class JobsMovedBySplits(unittest.TestCase):
         self.assertNotIn("movedFrom", found[0])
 
 
+class SecretsAndActionsMovedBySplits(unittest.TestCase):
+    """A split that moves a privileged job carries its secret references (WF004) and third-party
+    actions (WF009) with it: like WF001's permissions, they are kept, not newly introduced. Field
+    trial: a split moved a `sync` job to a workflow_run file, and its four secrets and three docker
+    actions each read as added rather than moved."""
+    OTHER = ".github/workflows/sync.yml"
+    SECRET = "      - run: deploy\n        env:\n          TOKEN: ${{ secrets.DEPLOY_TOKEN }}\n"
+    ACTION = "      - uses: docker/login-action@v3\n"
+
+    def _job(self, name, steps, trigger="push", perms="{contents: write}"):
+        return (f"on: {trigger}\njobs:\n  {name}:\n    runs-on: ubuntu-latest\n"
+                f"    permissions: {perms}\n    steps:\n{steps}")
+
+    def test_secret_reference_moved_to_a_new_file_says_it_moved(self):
+        base = {WF: self._job("sync", self.SECRET, trigger="pull_request_target")}
+        head = {WF: self._job("build", "      - run: make\n"),
+                self.OTHER: self._job("sync", self.SECRET, trigger="workflow_run")}
+        moved = [f for f in scan(base, head)["findings"] if f["rule"] == "WF004"]
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0]["movedFrom"], {"file": WF, "job": "sync"})
+        self.assertIn("reference looks moved, not added", moved[0]["message"])
+        self.assertIn(f"job sync in {WF}", moved[0]["message"])
+
+    def test_third_party_action_moved_to_a_new_file_says_it_moved(self):
+        base = {WF: self._job("sync", self.ACTION, trigger="pull_request_target")}
+        head = {WF: self._job("build", "      - run: make\n"),
+                self.OTHER: self._job("sync", self.ACTION, trigger="workflow_run")}
+        moved = [f for f in scan(base, head)["findings"] if f["rule"] == "WF009"]
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0]["movedFrom"], {"file": WF, "job": "sync"})
+        self.assertIn("looks moved, not added", moved[0]["message"])
+
+    def test_moved_job_out_of_a_deleted_file_carries_its_secret_and_action(self):
+        both = self.SECRET + self.ACTION
+        base = {WF: self._job("sync", both, trigger="pull_request_target")}
+        head = {self.OTHER: self._job("sync", both, trigger="workflow_run")}
+        moved = {f["rule"]: f for f in scan(base, head)["findings"] if f["rule"] in ("WF004", "WF009")}
+        self.assertEqual(moved["WF004"]["movedFrom"], {"file": WF, "job": "sync"})
+        self.assertEqual(moved["WF009"]["movedFrom"], {"file": WF, "job": "sync"})
+
+    def test_new_secret_not_held_by_a_removed_job_is_still_added(self):
+        base = {WF: self._job("build", "      - run: make\n")}
+        head = {WF: self._job("build", "      - run: make\n"),
+                self.OTHER: self._job("sync", self.SECRET, trigger="workflow_run")}
+        found = [f for f in scan(base, head)["findings"] if f["rule"] == "WF004"]
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("movedFrom", found[0])
+        self.assertIn("adds a reference", found[0]["message"])
+
+    def test_new_action_not_held_by_a_removed_job_is_still_introduced(self):
+        base = {WF: self._job("build", "      - run: make\n")}
+        head = {WF: self._job("build", "      - run: make\n"),
+                self.OTHER: self._job("sync", self.ACTION, trigger="workflow_run")}
+        found = [f for f in scan(base, head)["findings"] if f["rule"] == "WF009"]
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("movedFrom", found[0])
+        self.assertIn("now runs third-party code", found[0]["message"])
+
+
 class RunnersBecomingHosted(unittest.TestCase):
     BASE = workflow("  a:\n    runs-on: ${{ inputs.runner }}\n    steps:\n      - run: make\n", permissions="{}")
 

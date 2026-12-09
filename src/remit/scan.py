@@ -405,6 +405,47 @@ def _describe_moves(new_grants, lost):
                            "verified.")
 
 
+def _describe_secret_moves(new_refs, lost):
+    """Reword a new job's WF004 when a job that loses the same secret in this change had it.
+
+    A workflow split moves a job's secret references into a new file along with the job, so the
+    reference is not new and the reviewer should compare the two jobs. Same preference order as
+    _describe_moves: the same job name, then one no new job claims, then the nearest-named file.
+    """
+    names = {ref[2] for ref in new_refs}
+    for item, path, name, secret in new_refs:
+        holders = [(file, job) for file, job, secrets in lost if secret in secrets]
+        if not holders:
+            continue
+        file, job = min(holders, key=lambda holder: (
+            holder[1] != name, holder[1] in names, -_shared_prefix(holder[0], path), holder))
+        where = "" if file == path else f" in {file}"
+        item["movedFrom"] = {"file": file, "job": job}
+        display = "all available secrets" if secret == "*" else secret
+        item["message"] = (f"Job {name} references {display}, which job {job}{where} loses in this change: the "
+                           "reference looks moved, not added. Compare the two jobs. Availability and actual access "
+                           "are not verified.")
+
+
+def _describe_action_moves(new_actions, lost):
+    """Reword a new job's WF009 when a job that loses the same third-party action had it.
+
+    Like _describe_secret_moves: a split that moves a job also moves the third-party code it runs,
+    so it is not newly introduced. Matched by the action's normalized owner/repo[/path] target.
+    """
+    names = {action[2] for action in new_actions}
+    for item, path, name, target, uses, via in new_actions:
+        holders = [(file, job) for file, job, targets in lost if target in targets]
+        if not holders:
+            continue
+        file, job = min(holders, key=lambda holder: (
+            holder[1] != name, holder[1] in names, -_shared_prefix(holder[0], path), holder))
+        where = "" if file == path else f" in {file}"
+        item["movedFrom"] = {"file": file, "job": job}
+        item["message"] = (f"Job {name} runs third-party code from {uses}{via}, which job {job}{where} loses in this "
+                           "change: it looks moved, not added. Compare the two jobs.")
+
+
 def _shared_prefix(first: str, second: str) -> int:
     """Length of the common start of two file names: pr-labeler.yml and pr-labeler-apply.yml."""
     first, second = first.rsplit("/", 1)[-1], second.rsplit("/", 1)[-1]
@@ -644,6 +685,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
     # they had, and the WF001 findings of new jobs: a split that moves a job's access into a new
     # file says so.
     removed_grants, new_grants = [], []
+    # Secrets (WF004) and third-party actions (WF009) a removed job carried, and the new jobs'
+    # findings, so a job that moves into another file reads as moved rather than adding them anew.
+    lost_secrets, new_secret_refs = [], []
+    lost_actions, new_actions = [], []
     for path in sorted(head.files):
         # A renamed workflow is compared with its old self: quiet unless the local code it
         # reaches changed.
@@ -684,6 +729,22 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
         workflow_flows = {
             side: local.workflow(path, documents[side], nodes[side].root if nodes[side] else None)
             for side, local in (("base", base_local), ("head", head_local))}
+        # A job present in the base file but gone from the head carries its secrets and third-party
+        # actions away: record them so a new job elsewhere that uses them reads as moved (WF004,
+        # WF009), as WF001 already does for its permissions.
+        for rem_name, rem_job in (before.get("jobs") or {}).items():
+            if rem_name in (after.get("jobs") or {}) or not isinstance(rem_job, dict):
+                continue
+            try:
+                rem_secrets, _ = _secret_refs(before, rem_job)
+            except ValueError:
+                rem_secrets = set()
+            if rem_secrets:
+                lost_secrets.append((base_path, rem_name, rem_secrets))
+            rem_targets = {c.target for c in workflow_flows["base"].get(rem_name, ([], [], []))[0]
+                           if isinstance(c, Code)}
+            if rem_targets:
+                lost_actions.append((base_path, rem_name, rem_targets))
         try:
             old_triggers = _triggers(before) if base.files.get(base_path) is not None else set()
             new_triggers = _triggers(after)
@@ -814,10 +875,12 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 added = set() if "*" in old else ({"*"} if "*" in new else new - old)
                 for secret in sorted(added):
                     display = "all available secrets" if secret == "*" else secret
-                    finding("WF004", path, name, None, display,
+                    item = finding("WF004", path, name, None, display,
                             f"Job {name} adds a reference or forwarding path to {display}. "
                             "Availability and actual access are not verified.",
                             lines.secret(name, secret))
+                    if old_job is None:
+                        new_secret_refs.append((item, path, name, secret))
             # Code the job runs, followed into local actions and reusable workflows.
             flows = {}
             for side, job in (("base", old_job), ("head", new_job)):
@@ -894,10 +957,12 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     via = f" through {code.file}" if code.file != path else ""
                     pinned = FULL_SHA.fullmatch(code.uses.rsplit("@", 1)[-1].strip()) if "@" in code.uses else None
                     advice = "Review the action." if pinned else "Review the action and pin it to a full commit SHA."
-                    finding("WF009", code.file, name, None, {"uses": code.uses, "privileges": granted},
+                    item = finding("WF009", code.file, name, None, {"uses": code.uses, "privileges": granted},
                             f"Job {name} now runs third-party code from {code.uses}{via}, which can use "
                             f"{'; '.join(granted)}. {advice}",
                             code.line, workflow=path)
+                    if old_job is None:
+                        new_actions.append((item, path, name, code.target, code.uses, via))
 
             # WF010 / WF011: pull request content brought into a privileged workflow.
             def privileged(document, exists, job_name=name):
@@ -1092,10 +1157,27 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
         if isinstance(base.files[path], Oversized):
             continue
         try:
-            _record_removed(removed_grants, path, parse(base.files[path])[0], {"jobs": {}}, defaults)
+            doc, located = parse(base.files[path])
         except (ValueError, yaml.YAMLError, RecursionError):
             continue  # an unreadable deleted file: nothing to match against
+        _record_removed(removed_grants, path, doc, {"jobs": {}}, defaults)
+        # A whole workflow deleted here: every job in it loses its secrets and third-party actions.
+        flows = base_local.workflow(path, doc, located.root if located else None)
+        for rem_name, rem_job in (doc.get("jobs") or {}).items():
+            if not isinstance(rem_job, dict):
+                continue
+            try:
+                rem_secrets, _ = _secret_refs(doc, rem_job)
+            except ValueError:
+                rem_secrets = set()
+            if rem_secrets:
+                lost_secrets.append((path, rem_name, rem_secrets))
+            rem_targets = {c.target for c in flows.get(rem_name, ([], [], []))[0] if isinstance(c, Code)}
+            if rem_targets:
+                lost_actions.append((path, rem_name, rem_targets))
     _describe_moves(new_grants, removed_grants)
+    _describe_secret_moves(new_secret_refs, lost_secrets)
+    _describe_action_moves(new_actions, lost_actions)
     report["findings"] = _merge_shared(report["findings"])
     if report["inheritedComparisons"]:
         report["assumptions"].append(
