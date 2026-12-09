@@ -547,16 +547,38 @@ def audit(snapshot: Snapshot, defaults=None, *, repository: str | None = None) -
     return report
 
 
-def _execution_text(runner: str | None) -> str:
-    """What WF010 can say about the content being run, given the step seen running it, if any."""
+# Actions that download an artifact into the directory their path: input names.
+DOWNLOAD_ACTIONS = ("actions/download-artifact", "dawidd6/action-download-artifact")
+
+
+def _execution_text(runner: str | None, fetch=None) -> str:
+    """What WF010 can say about the content being run, given the step seen running it, if any.
+
+    An artifact is how a workflow_run job is meant to receive a pull request run's results, so
+    for one the advice is how to keep it as data: the job's work is not pull request code to
+    move to the pull_request trigger."""
+    artifact = fetch is not None and fetch.kind == "artifact"
+    keep = ""
+    if artifact and fetch.apart:
+        keep = (" The download lands apart from the job's code, so it stays data while everything after it "
+                "only reads it: make sure nothing runs, sources, extracts or copies out of it, or hands it to "
+                "a program that might.")
+    elif artifact:
+        place = ("`path: ${{ runner.temp }}/artifact`" if fetch.ref.casefold() in DOWNLOAD_ACTIONS
+                 else "a directory under `$RUNNER_TEMP`")
+        keep = (f" If the job only reads the artifact, download it outside the workspace (for example {place}) "
+                "and read it from there as data.")
     if runner is None:
         return ("Remit saw no later script or local action that runs it: check whether the actions "
                 "that follow execute or interpret these files, and if they do, move that work to the "
-                "pull_request trigger.")
-    if runner.startswith("the same script"):
-        seen = runner[0].upper() + runner[1:] + " also runs other commands"
-    else:
-        seen = runner[0].upper() + runner[1:] + " runs after it"
+                "pull_request trigger." + keep)
+    same = runner.startswith("the same script")
+    seen = runner[0].upper() + runner[1:] + (" also runs other commands" if same else " runs after it")
+    if artifact:
+        return (f"{seen}: if {'one of them runs' if same else 'that step, or a tool it calls, runs'} or loads a "
+                "file from the artifact, pull request code runs with those permissions and can write to the "
+                "Actions cache of the branch the workflow runs on, which later trusted runs may restore."
+                + keep + " Anything that has to run pull request files belongs under the pull_request trigger.")
     return (f"{seen}, which can execute pull request files with those permissions and write to the "
             "Actions cache of the branch the workflow runs on, which later trusted runs may restore. "
             "Run pull request code under the pull_request trigger instead.")
@@ -1090,7 +1112,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                               + (f" The reference can move after the check. {_pin_advice(head_triggers)}"
                                  if fetch.mutable else "")) if checked else ""
                     pending.append((fetch, after_value, f"{opening}. The job has {capability_text}. "
-                                    + _execution_text(runner) + unsafe_text + advice,
+                                    + _execution_text(runner, fetch) + unsafe_text + advice,
                                     "low" if gated else "medium" if checked else "high"))
             # One WF010 per job: the most severe source leads, the others are listed with it.
             if pending:
@@ -1117,14 +1139,23 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 # move into the other workflow or a step, which this cannot follow.
                 payloads = {PAYLOADS[trigger] for trigger in head_triggers}
                 try:
-                    fork_triggers = sorted(trigger for trigger in set(_triggers(before)) & set(FORK_TRIGGERS)
-                                           if PAYLOADS[trigger] in payloads)
+                    base_fork = set(_triggers(before)) & set(FORK_TRIGGERS)
                 except ValueError:
-                    fork_triggers = []
+                    base_fork = set()
+                fork_triggers = sorted(trigger for trigger in base_fork if PAYLOADS[trigger] in payloads)
+                # A condition that only picked among the workflow's triggers kept no forks out when
+                # a fork's pull request could start the job through another of them: beside a
+                # workflow_run trigger, `github.event_name == 'pull_request_target'` ran the job
+                # for every fork. Moving such a job to workflow_run opens nothing. A check that
+                # told forks apart on its own trigger is still a removal, whatever else was open.
+                moved = all(excludes_untrusted_runs(before, name, trigger, [{"github.event_name": trigger}])
+                            for trigger in fork_triggers) \
+                    and any(not excludes_fork_runs(before, name, trigger)
+                            for trigger in base_fork & set(PRIVILEGED_TRIGGERS))
                 # The same test on both sides: a condition that keeps out only unmerged forks
                 # (pull_request.merged == true) and is unchanged is not a removal.
-                kept_out = bool(fork_triggers) and all(excludes_fork_runs(before, name, trigger)
-                                                       for trigger in fork_triggers) \
+                kept_out = bool(fork_triggers) and not moved \
+                    and all(excludes_fork_runs(before, name, trigger) for trigger in fork_triggers) \
                     and not all(excludes_fork_runs(after, name, trigger) for trigger in head_triggers)
                 # A label or approval removed for a trigger whose payload stayed.
                 shared = {trigger for trigger in head_triggers
