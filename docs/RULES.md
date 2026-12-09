@@ -319,11 +319,13 @@ commit) does not have. Directories that tools read on their own (`.github`,
 apart, and neither is a directory inside a checkout of another repository or ref,
 or one Remit can't tell is absent. Every later step is then read:
 
-- a command that runs, sources, extracts or copies out of the download, passes
-  its path to a program Remit doesn't know, or writes a value read from it to
-  `$GITHUB_ENV`, `$GITHUB_PATH` or a step output that a later script expands,
-  counts as running it, and so does a build tool run over the workspace when
-  the download is in the workspace;
+- a command that runs or sources the download, extracts or copies it to
+  somewhere that is not apart, passes its path to a program Remit doesn't know,
+  or writes a value read from it to `$GITHUB_ENV`, `$GITHUB_PATH` or a step
+  output that a later script expands, counts as running it, and so does a build
+  tool run over the workspace when the download is in the workspace. An
+  extraction or copy to somewhere apart is followed instead: what it wrote is
+  then part of the download;
 - a local composite action is followed: its steps are read where the calling
   step stands, with each `${{ inputs.x }}` replaced by the caller's value or the
   input's default. An input used inside a longer expression, an action Remit
@@ -414,9 +416,15 @@ where the artifact is:
   earlier step's output or a `format()` call, which may already be outside the
   workspace;
 - already apart: the finding says so, and that the artifact stays data while
-  everything after it only reads it. It is reported because something after the
-  download runs, sources, extracts or copies out of it, or is handed it in a way
-  Remit can't read.
+  everything after it only reads it. It is reported because a later step
+  counts as running it, in one of the ways listed above. The finding names them:
+  running or sourcing it, handing it to a program that might, and writing a
+  value read from it to `$GITHUB_ENV`, `$GITHUB_PATH` or a step output that a
+  later script expands. It then says to keep the artifact, and anything
+  unpacked or copied from it, outside the workspace. An archive has to be
+  unpacked to be read, so what matters is where: `unzip pr.zip` in the
+  workspace is reported, and `unzip pr.zip -d "$RUNNER_TEMP/pr"`, read from
+  there, is not.
 
 The severity and the recorded `after` are the same in both cases. Checkouts and
 fetches are worded as before: with a step seen running the content, the finding
