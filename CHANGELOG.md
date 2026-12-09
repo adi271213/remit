@@ -19,25 +19,35 @@ is the 74-case replay.
   fix: download the artifact outside the workspace and read it from there, with
   `path: ${{ runner.temp }}/artifact` as the example for the download actions
   and a directory under `$RUNNER_TEMP` for a script. A job that does so and
-  only reads the files is not reported. When the download already lands apart
-  from the job's code, the finding says that instead, and that nothing after it
-  may run, source, extract or copy out of it. The severity and the recorded
-  `after` are unchanged, so a code scanning alert keeps its fingerprint.
-  Checkouts and fetches are worded as before.
+  only reads the files is not reported. Before the advice the finding says what
+  it knows: with no `path:`, that the action puts the artifact in the
+  workspace; otherwise, as for a path taken from an earlier step's output, that
+  Remit could not tell that the download lands apart. When the download already
+  lands apart from the job's code, the finding says that instead, and that
+  nothing after it may run, source, extract or copy out of it. The severity and
+  the recorded `after` are unchanged, so a code scanning alert keeps its
+  fingerprint. Checkouts and fetches are worded as before.
 - **WF003 no longer says a job stopped keeping forks out when it never did.**
   In a workflow with `pull_request_target` and `workflow_run` triggers, a
   condition such as `github.event_name == 'pull_request_target' && …` only
   picks one of the triggers: forks' pull requests could start the job all
   along. Moving that job to `workflow_run` was reported as "no longer keeps out
-  pull requests from forks". It is now quiet. The move is still reported when
-  the job kept forks out of the trigger it ran on (a same-repository check
-  beside the event name), or when no pull request could start it
-  (`github.event_name == 'push'`).
+  pull requests from forks". It is now quiet when the move opens nothing. When
+  the job waited for a person (a required label, an environment approval, a
+  trusted commenter, or a check in a needed job) and the moved job waits for
+  none, the finding stays and says what was lost ("no longer waits for a
+  label"), with the same recorded `before` and `after`. The move is also still
+  reported when the job kept forks out of the trigger it ran on (a
+  same-repository check beside the event name), or when no pull request could
+  start it (`github.event_name == 'push'`).
 
 Version 1.4.6 was not uploaded to PyPI. On PyPI this version follows 1.4.5
 and includes the 1.4.6 change.
 
-Recorded runs: [CI on pull request #68](https://github.com/adi271213/remit/actions/runs/48376426800).
+Recorded runs: CI on pull requests
+[#68](https://github.com/adi271213/remit/actions/runs/48376426800),
+[#70](https://github.com/adi271213/remit/actions/runs/48380474997) and
+[#71](https://github.com/adi271213/remit/actions/runs/48382624679).
 
 ## Version 1.4.6 — 2026-12-09
 

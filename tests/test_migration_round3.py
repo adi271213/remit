@@ -23,6 +23,8 @@ RUN_ID = "run-id: ${{ github.event.workflow_run.id }}\n"
 TEMP = "${{ runner.temp }}/artifact"
 DATA_ADVICE = "download it outside the workspace (for example `path: ${{ runner.temp }}/artifact`)"
 APART = "The download lands apart from the job's code"
+IN_WORKSPACE = "With no `path:`, the action puts the artifact in the workspace."
+NOT_PLACED = "Remit could not tell that this download lands apart from the job's code."
 OLD_ADVICE = "Run pull request code under the pull_request trigger instead."
 
 
@@ -98,16 +100,41 @@ class ArtifactHandOffAdvice(unittest.TestCase):
         self.assertIn(DATA_ADVICE, other_action["message"])
         script = ('      - run: gh run download "${{ github.event.workflow_run.id }}" --name report\n'
                   "        env:\n          GH_TOKEN: ${{ github.token }}\n      - run: cat report.md\n")
-        self.assertIn("download it outside the workspace (for example a directory under `$RUNNER_TEMP`)",
-                      only(script)["message"])
+        self.assertIn(NOT_PLACED + " If the job only reads the artifact, download it outside the workspace "
+                      "(for example a directory under `$RUNNER_TEMP`)", only(script)["message"])
         self.assertNotIn("path:", only(script)["message"])
+
+    def test_only_a_download_left_on_its_default_is_said_to_be_in_the_workspace(self):
+        for action in ("actions/download-artifact@v5", "dawidd6/action-download-artifact@v6"):
+            with self.subTest(action=action):
+                message = only(download(action=action) + "      - run: head -n1 pr-number\n")["message"]
+                self.assertIn(IN_WORKSPACE + " If the job only reads the artifact, " + DATA_ADVICE, message)
+                self.assertNotIn(NOT_PLACED, message)
+
+    def test_a_path_that_cannot_be_read_is_not_said_to_be_in_the_workspace(self):
+        # Each of these may already be outside the workspace: the finding says what Remit knows.
+        made = "      - id: tmp\n        run: echo \"dir=$(mktemp -d)\" >> \"$GITHUB_OUTPUT\"\n"
+        read = "      - run: head -n1 \"$DIR/pr-number\"\n        env:\n          DIR: ${{ steps.tmp.outputs.dir }}\n"
+        cases = {
+            "an earlier step's output": made + download("${{ steps.tmp.outputs.dir }}") + read,
+            "a path an expression builds": download("${{ format('{0}/artifact', runner.temp) }}")
+            + '      - run: head -n1 "$RUNNER_TEMP/artifact/pr-number"\n',
+            "a directory tools read on their own": download(".github/data") + "      - run: head -n1 .github/data/pr-number\n",
+        }
+        for case, steps in cases.items():
+            with self.subTest(case=case):
+                message = only(steps)["message"]
+                self.assertIn(NOT_PLACED + " If the job only reads the artifact, " + DATA_ADVICE, message)
+                self.assertNotIn(IN_WORKSPACE, message)
+        # The path from the example is one it can read.
+        self.assertEqual(wf010(download(TEMP) + '      - run: head -n1 "$RUNNER_TEMP/artifact/pr-number"\n'), [])
 
     def test_a_download_inside_a_composite_action_is_judged_with_the_job_around_it(self):
         action = ("name: Fetch\nruns:\n  using: composite\n  steps:\n    - uses: actions/download-artifact@v5\n"
                   "      with:\n        name: report\nPATH        " + RUN_ID)
         call = "      - uses: ./.github/actions/fetch\n"
         in_workspace = only(call + "      - run: cat report.md\n", {ACTION: action.replace("PATH", "")})
-        self.assertIn(DATA_ADVICE, in_workspace["message"])
+        self.assertIn(IN_WORKSPACE + " If the job only reads the artifact, " + DATA_ADVICE, in_workspace["message"])
         apart = action.replace("PATH", f"        path: {TEMP}\n")
         run = only(call + '      - run: bash "$RUNNER_TEMP/artifact/run.sh"\n', {ACTION: apart})
         self.assertIn(APART, run["message"])
@@ -147,9 +174,22 @@ STEPS = ("    runs-on: ubuntu-latest\n    permissions:\n      pull-requests: wri
          "          GH_TOKEN: ${{ github.token }}\n")
 
 
-def intake(triggers, condition=""):
-    return ("on:\n" + triggers + "permissions: {}\njobs:\n  intake:\n"
-            + (f"    if: {condition}\n" if condition else "") + STEPS)
+LABEL = "contains(github.event.pull_request.labels.*.name, 'ok')"
+COMMENT = "  issue_comment:\n    types: [created]\n"
+MEMBER = ("github.event_name == 'issue_comment' && "
+          "contains(fromJSON('[\"OWNER\", \"MEMBER\"]'), github.event.comment.author_association)")
+ENVIRONMENT = "    environment: review\n"
+# A needed job whose output looks like a permission check: named in findings, never trusted.
+CHECK = "needs.permission-gate.outputs.allowed == 'true'"
+CHECKED = "    needs: permission-gate\n"
+GATE_JOB = ("  permission-gate:\n    runs-on: ubuntu-latest\n    outputs:\n"
+            "      allowed: ${{ steps.check.outputs.allowed }}\n    steps:\n"
+            "      - id: check\n        run: echo \"allowed=true\" >> \"$GITHUB_OUTPUT\"\n")
+
+
+def intake(triggers, condition="", keys="", jobs=""):
+    return ("on:\n" + triggers + "permissions: {}\njobs:\n" + jobs + "  intake:\n"
+            + (f"    if: {condition}\n" if condition else "") + keys + STEPS)
 
 
 def lost_fork_check(before, after):
@@ -160,17 +200,71 @@ def lost_fork_check(before, after):
 
 class JobsThatForksCouldAlreadyStart(unittest.TestCase):
     """A condition that only picked one of the workflow's triggers kept no forks out when the
-    trigger it picked ran the job for every fork. Moving that job to workflow_run opens nothing."""
+    trigger it picked ran the job for every fork. Moving that job to workflow_run opens nothing,
+    unless the job waited for a person there and no longer does."""
 
     def test_a_job_moved_off_pull_request_target_is_quiet(self):
+        # A label the job must not have lets every other pull request through: it is no gate.
         label = "!contains(github.event.pull_request.labels.*.name, 'triage')"
         for before, after in ((f"{ON_TARGET} && {label}", "needs.find.outputs.numbers != '[]'"),
                               (f"{ON_TARGET} && {label}", "github.event.workflow_run.conclusion == 'success'"),
-                              (ON_TARGET, ""),
-                              # A label is not a fork check, and a split's gates are not followed.
-                              (f"{ON_TARGET} && contains(github.event.pull_request.labels.*.name, 'ok')", "")):
+                              (ON_TARGET, "")):
             with self.subTest(before=before, after=after):
                 self.assertEqual(lost_fork_check(intake(TARGET + RUN, before), intake(RUN, after)), [])
+        # The same for a job any commenter could start.
+        self.assertEqual(lost_fork_check(intake(COMMENT + RUN, "github.event_name == 'issue_comment'"),
+                                         intake(RUN)), [])
+
+    def test_a_job_that_still_waits_for_a_person_is_quiet(self):
+        cases = {
+            "the same environment": (intake(TARGET + RUN, ON_TARGET, ENVIRONMENT), intake(RUN, "", ENVIRONMENT)),
+            "an environment in place of the label": (intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}"),
+                                                     intake(RUN, "", ENVIRONMENT)),
+            "the same check in a needed job": (intake(TARGET + RUN, f"{ON_TARGET} && {CHECK}", CHECKED, GATE_JOB),
+                                               intake(RUN, CHECK, CHECKED, GATE_JOB)),
+        }
+        for case, (before, after) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(lost_fork_check(before, after), [])
+
+    def test_a_job_that_waited_for_a_person_is_still_reported(self):
+        # Forks could start it, but only once someone let them. After the move anyone can, and
+        # the finding says what was lost: forks as such were never kept out.
+        labeled = "  pull_request_target:\n    types: [labeled]\n"
+        cases = {
+            "a label": (intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}"), intake(RUN)),
+            "a label, with another condition after": (
+                intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}"),
+                intake(RUN, "github.event.workflow_run.conclusion == 'success'")),
+            "a label event": (intake(labeled + RUN, ON_TARGET), intake(RUN)),
+            "environment approval": (intake(TARGET + RUN, ON_TARGET, ENVIRONMENT), intake(RUN)),
+            "a comment command": (intake(COMMENT + RUN, MEMBER), intake(RUN)),
+            "job permission-gate's allowed output (a check Remit can't verify)": (
+                intake(TARGET + RUN, f"{ON_TARGET} && {CHECK}", CHECKED, GATE_JOB),
+                intake(RUN, "", CHECKED, GATE_JOB)),
+        }
+        for case, (before, after) in cases.items():
+            with self.subTest(case=case):
+                found = lost_fork_check(before, after)
+                self.assertEqual(len(found), 1)
+                gate = "a label" if case.startswith("a label") else case
+                self.assertIn(f"Job intake runs on workflow_run and no longer waits for {gate}: its condition", found[0])
+                self.assertIn("Anyone who can open a pull request can now start it", found[0])
+                self.assertNotIn("keeps out pull requests from forks", found[0])
+
+    def test_a_lost_gate_keeps_the_evidence_it_had(self):
+        # Only the sentence changed: the recorded condition, and so the alert's fingerprint, did not.
+        before = intake(TARGET + RUN, f"{ON_TARGET} && {LABEL}")
+        report = compare(Snapshot("base", {INTAKE: before}), Snapshot("head", {INTAKE: intake(RUN)}))
+        found = [f for f in report["findings"] if f["rule"] == "WF003" and f["job"]]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["before"], {"if": f"{ON_TARGET} && {LABEL}"})
+        self.assertEqual(found[0]["after"], {"trigger": ["workflow_run"], "if": None})
+
+    def test_a_fork_check_beside_a_label_is_reported_as_a_fork_check(self):
+        found = lost_fork_check(intake(TARGET + RUN, f"{ON_TARGET} && {SAME_REPO} && {LABEL}"), intake(RUN))
+        self.assertEqual(len(found), 1)
+        self.assertIn("no longer keeps out pull requests from forks", found[0])
 
     def test_the_trigger_can_be_picked_by_a_needed_job(self):
         def workflow(triggers, condition):

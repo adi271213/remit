@@ -566,8 +566,12 @@ def _execution_text(runner: str | None, fetch=None) -> str:
     elif artifact:
         place = ("`path: ${{ runner.temp }}/artifact`" if fetch.ref.casefold() in DOWNLOAD_ACTIONS
                  else "a directory under `$RUNNER_TEMP`")
-        keep = (f" If the job only reads the artifact, download it outside the workspace (for example {place}) "
-                "and read it from there as data.")
+        # Only a download action left on its default is known to be in the workspace: a path
+        # that can't be read may already be outside it.
+        where = ("With no `path:`, the action puts the artifact in the workspace." if fetch.default
+                 else "Remit could not tell that this download lands apart from the job's code.")
+        keep = (f" {where} If the job only reads the artifact, download it outside the workspace (for example "
+                f"{place}) and read it from there as data.")
     if runner is None:
         return ("Remit saw no later script or local action that runs it: check whether the actions "
                 "that follow execute or interpret these files, and if they do, move that work to the "
@@ -1146,12 +1150,16 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 # A condition that only picked among the workflow's triggers kept no forks out when
                 # a fork's pull request could start the job through another of them: beside a
                 # workflow_run trigger, `github.event_name == 'pull_request_target'` ran the job
-                # for every fork. Moving such a job to workflow_run opens nothing. A check that
-                # told forks apart on its own trigger is still a removal, whatever else was open.
-                moved = all(excludes_untrusted_runs(before, name, trigger, [{"github.event_name": trigger}])
-                            for trigger in fork_triggers) \
+                # for every fork. A check that told forks apart on its own trigger is still a
+                # removal, whatever else was open.
+                picked = all(excludes_untrusted_runs(before, name, trigger, [{"github.event_name": trigger}])
+                             for trigger in fork_triggers) \
                     and any(not excludes_fork_runs(before, name, trigger)
                             for trigger in base_fork & set(PRIVILEGED_TRIGGERS))
+                # Moving such a job to workflow_run opens nothing, unless the job waited for a
+                # person where forks could reach it (a label, an approval) and no longer does.
+                waited = bool(base_gate or base_check) and not (head_gate or head_check)
+                moved = picked and not waited
                 # The same test on both sides: a condition that keeps out only unmerged forks
                 # (pull_request.merged == true) and is unchanged is not a removal.
                 kept_out = bool(fork_triggers) and not moved \
@@ -1167,7 +1175,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     def shown(value):
                         return " ".join(str(value).split())
                     if kept_out:
-                        lost = "no longer keeps out pull requests from forks"
+                        # A job forks could start once a person let them kept out the pull
+                        # requests nobody had approved, not forks as such.
+                        lost = (f"no longer waits for {base_gate or base_check}" if picked
+                                else "no longer keeps out pull requests from forks")
                         removed = {"if": shown(old_if)} if old_if is not None else {"keptOut": kept_out}
                     else:
                         lost = f"no longer waits for {base_gate}"
