@@ -51,7 +51,8 @@ Recorded runs: CI on pull requests
 [#68](https://github.com/adi271213/remit/actions/runs/48376426800),
 [#70](https://github.com/adi271213/remit/actions/runs/48380474997),
 [#71](https://github.com/adi271213/remit/actions/runs/48382624679) and
-[#72](https://github.com/adi271213/remit/actions/runs/48387425817).
+[#72](https://github.com/adi271213/remit/actions/runs/48387425817),
+and the [hosted contract](https://github.com/adi271213/remit/actions/runs/48390610427).
 
 ## Version 1.4.6 — 2026-12-09
 
