@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 1.4.8 — 2026-12-10
 
 From running Remit 1.4.7 on 121 more open pull requests, found by searching
 GitHub for pull requests about `pull_request_target` and `workflow_run`
@@ -89,12 +89,12 @@ the same, as diffs and as audits, and so is the 74-case replay.
   group of commands or by a script file), so in a workflow that reads the list
   whole, a checkout or fetch of anything, or a download or package install from
   a URL, that is neither a fixed value nor a value followed from the list makes
-  the analysis `incomplete` too. Given in an input to an action
-  from another repository, the list still makes the analysis `incomplete`, as
-  other pull request content does, and so does a computed index into it.
-  `github.event.workflow_run` and `github.event` used whole are unchanged.
-  This changes one expectation of 1.4.7's tests, which asserted that the list
-  used whole is event data whose content can't be told.
+  the analysis `incomplete` too. Given in an input to an action from another
+  repository, the list still makes the analysis `incomplete`, as other pull
+  request content does, and so does a computed index into it.
+  `github.event.workflow_run` and `github.event` used whole are unchanged. This
+  changes one expectation of 1.4.7's tests, which asserted that the list used
+  whole is event data whose content can't be told.
 - **Of two checkouts of one pull request reference, the one that opts out is
   reported.** When a job checked out the same reference twice, only the first
   checkout was looked at. If only the second set
@@ -108,6 +108,9 @@ the same, as diffs and as audits, and so is the 74-case replay.
   `--method=DELETE`) is no longer counted as a download. Another command in
   the script that downloads still is, and so, as before, is a `curl` that
   lists the run's artifacts.
+
+Recorded runs: CI on pull request
+[#74](https://github.com/adi271213/remit/actions/runs/48667397607).
 
 ## Version 1.4.7 — 2026-12-09
 
