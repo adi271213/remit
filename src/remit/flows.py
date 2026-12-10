@@ -120,8 +120,11 @@ JS_RUN_ID = re.compile(r"payload\s*\.\s*workflow_run\s*\.\s*id\b")
 # The id of the run the job itself is part of: the other run a variable is commonly given.
 CURRENT_RUN = re.compile(r"\$\{\{\s*(?i:github\s*\.\s*run_id)\s*\}\}|\$\{GITHUB_RUN_ID\}"
                          r"|\$GITHUB_RUN_ID(?![A-Za-z0-9_])")
-# The run whose artifacts a REST request lists: /actions/runs/<run>/artifacts.
-RUN_ARTIFACTS = re.compile(r"/actions/runs/((?:\$\{\{[^}]*\}\}|[^\s/])+)/artifacts", re.IGNORECASE)
+# The run whose artifacts a REST request lists: /actions/runs/<run>/artifacts. The run is
+# made of ${{ }} expressions, which may hold spaces, and other characters but a space or a
+# slash. The three alternatives never match the same text (a $ starts an expression or is
+# a character alone), so a line that is not such a request is rejected in linear time.
+RUN_ARTIFACTS = re.compile(r"/actions/runs/((?:\$\{\{[^}]*\}\}|\$(?!\{\{)|[^\s/$])+)/artifacts", re.IGNORECASE)
 # A request that deletes: never a download.
 HTTP_DELETE = re.compile(r"(?:-X\s*|--request[=\s]+|--method[=\s]+)['\"]?DELETE\b", re.IGNORECASE)
 # gh run download's options that take a value: the word after one is not the run.
