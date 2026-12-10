@@ -110,7 +110,8 @@ the same, as diffs and as audits, and so is the 74-case replay.
   lists the run's artifacts.
 
 Recorded runs: CI on pull request
-[#74](https://github.com/adi271213/remit/actions/runs/48667397607).
+[#74](https://github.com/adi271213/remit/actions/runs/48667397607), and the
+[hosted contract](https://github.com/adi271213/remit/actions/runs/48673496120).
 
 ## Version 1.4.7 — 2026-12-09
 

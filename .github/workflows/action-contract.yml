@@ -42,7 +42,7 @@ jobs:
       - name: Run pinned Action mode
         id: result
         continue-on-error: true
-        uses: adi271213/remit@67ea3277c9be2944ea16abd325c9c119d40c4fa1 # v1.4.7
+        uses: adi271213/remit@c1a73b0619a2bdd737e6a6918bd7351359ffb369 # v1.4.8
         with:
           mode: ${{ matrix.mode }}
           base: ${{ steps.refs.outputs.base }}
