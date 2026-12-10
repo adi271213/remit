@@ -302,12 +302,75 @@ request author controls. WF010 is reported when such a job newly:
 - downloads artifacts from the triggering run (`actions/download-artifact` with a
   `workflow_run` run ID, `dawidd6/action-download-artifact`, `gh run download`
   with a `workflow_run` run ID, or `downloadArtifact` in an `actions/github-script`
-  script that refers to `workflow_run`).
+  script that refers to `workflow_run`). The run ID
+  (`github.event.workflow_run.id`) is also followed to the download through
+  environment variables, outputs and inputs (see below): a job that passes it
+  to a reusable workflow as `run_id`, where `actions/download-artifact` is
+  given `run-id: ${{ inputs.run_id }}`, is reported for that download. A
+  command that only deletes (`curl -X DELETE`, `--request DELETE`,
+  `--method=DELETE`) downloads nothing.
 
 The finding lists the trigger and what the job can use. It is also reported when
 an existing checkout becomes privileged because the trigger changed, and when the
 pattern appears inside a local action or reusable workflow the job uses. A
-version bump of a download action is quiet.
+version bump of a download action is quiet. A step's own `if:` does not decide
+whether it is reported: a checkout or download in a conditional step is
+reported as if it ran.
+
+**Moved jobs.** When a new job is a job removed in the same change (renamed,
+merged with others into a matrix, or moved to another file), its finding stays,
+with the same severity and the same recorded `after`, but says the content
+looks moved rather than added and names a removed job in `movedFrom` (`file`,
+`job`), as WF001 does: "…brings in pull request content
+(actions/download-artifact), as job upload-api and 4 other removed jobs did
+before this change: it looks moved, not added. Compare the jobs." That is said
+only when both of these hold:
+
+- In every row of its matrix, the new job is one of the removed jobs step for
+  step; different rows may be different removed jobs. It starts the same way:
+  the same job `if:` and `needs`, each job it waits for (and each job those
+  wait for) unchanged, and the same runner, container, services, environment,
+  `defaults` and workflow and job `env:`. And it has the same steps in the
+  same order: the same script, shell and working directory, or the same
+  action with the same `with:` inputs; the same `env:` and
+  `continue-on-error`; and the same condition. A step's `if:` is compared as
+  what is left of it in that row: the row's matrix values are filled in and
+  what they decide is worked out, and no condition is the same as `success()`.
+  A step that can't run in the row is left out. Wherever a step names another
+  by its id (`steps.<id>.outputs.x` in a condition, a script, an input or
+  `env:`), it is compared as naming that step's place, so two ids swapped are
+  not the same job. A value that reads the row in any other way than one field
+  in an expression (`toJSON(matrix)`, `matrix.os || 'linux'`), here or in the
+  local code the job reaches, makes each row compared with its values. When
+  anything compared reads the `strategy` context (`strategy.job-index`), the
+  two jobs' `strategy:` must be written the same, since a row's place is not
+  one of its values. When anything compared reads the job's own name or its
+  workflow's (`github.job`, `github.workflow`, `github.action`, `$GITHUB_JOB`,
+  `$GITHUB_WORKFLOW` and the like), the job must keep its name, in a workflow
+  of the same name in the same file. Otherwise step names and ids, the job's
+  name and the artifact `name:` given to a download action are not compared:
+  every artifact of a run that a pull request started is the pull request's.
+- The new job gains nothing on the way. It runs on no trigger, and no trigger
+  setting (`workflows:`, `types:`, filters), that the removed job did not;
+  brings in each of its sources as the removed job did (the same kind and
+  reference, the same step condition, the same `allow-unsafe-pr-checkout`);
+  reaches the same local actions and reusable workflows, unchanged, as do the
+  jobs it waits for, each one whose code is all in what is compared: a
+  JavaScript or Docker action, a composite action that runs a file from its own
+  directory (`$GITHUB_ACTION_PATH`, `github.action_path`), or a local action or
+  workflow chosen by an expression means the job is not compared, and is
+  reported as new; and has at most the removed job's token permissions and
+  secrets, scope by scope. The repository's default token can't be seen: a new
+  job left on it matches only a removed job that was on it too, and a removed
+  job on it is taken to have had no more than GitHub's most restrictive
+  default (`contents: read`, `packages: read`).
+
+Neither job may wait for a label, an approval, a check in a needed job or a
+merge. So when one removed job ran an artifact with a read-only token and
+another held the write token, the job that replaces both is reported as new:
+pull request content reaches that token for the first time. In a shared local
+action or reusable workflow, a finding that reads as moved for one job is not
+merged with the same finding of a job for which it is new.
 
 **Downloads and fetches that stay data.** An artifact, or an archive saved to a
 file of the job's choosing, is quiet only when it lands apart from the job's code
@@ -485,12 +548,15 @@ can still read those secrets out and act through the API. Severities are
 unchanged; these notes only bound real-world exploitability. Platform behaviour
 can change and may vary by plan or configuration, so confirm it for the
 repository in hand rather than assuming it.
-
 **One finding per job.** When a job brings in pull request content more than
 once (a checkout and a later `git fetch`, or a checkout and an artifact), it
-gets one WF010 finding. The most severe source leads, then the first by line;
-the others are listed in the message and in `after.alsoBringsIn` (`kind`,
-`ref`, `file`, `line`). WF011 findings are not merged.
+gets one WF010 finding. The most severe source leads. Among equals the first by
+line leads, except that a download found only by following the triggering run's
+ID, and content selected by a value read from the head of
+`github.event.workflow_run.pull_requests`, come after the others: a job that
+was reported before either was followed keeps its finding. The others are
+listed in the message and in `after.alsoBringsIn` (`kind`, `ref`, `file`,
+`line`). WF011 findings are not merged.
 
 **`allow-unsafe-pr-checkout`.** Current `actions/checkout` releases (v4.4.0,
 v5.1.0, v6.1.0, v7) refuse to check out a fork's pull request under
@@ -498,7 +564,10 @@ v5.1.0, v6.1.0, v7) refuse to check out a fork's pull request under
 `allow-unsafe-pr-checkout: true`. A pull request checkout that sets it, or sets
 it from an expression, says so in its WF010 or WF011 finding and records
 `after.allowUnsafePrCheckout` (`true` or `expression`). On a pull request diff,
-adding it to a checkout that was already reported is reported again. Without
+adding it to a checkout that was already reported is reported again. Of several
+checkouts of the same reference in a job, the one that sets it stands for the
+others, and adding it to one of them is reported again only when none of them
+set it before. Without
 it, Remit still reports the checkout: older pinned releases don't refuse, and
 `ref:` alone doesn't show which release runs.
 
@@ -536,6 +605,25 @@ A pull request reference is followed to where it is used through:
   (`${{ inputs.x }}`), including an input's declared `default` when the caller
   doesn't pass it, and a composite action's outputs back to the caller.
 
+The triggering run's ID (`github.event.workflow_run.id`) is followed through
+the same four, to the step that downloads that run's artifacts:
+`actions/download-artifact`'s `run-id`, the run `gh run download` names, a
+script that requests `/actions/runs/<run>/artifacts` and then downloads, or
+`downloadArtifact` in `actions/github-script` when a `run_id` the script
+passes is the ID: written there (`run_id: Number(process.env.RUN_ID)`), or
+named by a script variable declared from it (`const id = …; … run_id: id`, or
+`{ run_id }`). The ID read elsewhere in the script, in a log line for
+example, does not count. A variable given something else no longer holds it:
+in an `env:` mapping any other value replaces it, and in a script or through
+`$GITHUB_ENV` a value Remit can read does (a literal, `github.run_id`,
+`$GITHUB_RUN_ID`), while one it can't read leaves the variable as it was. What
+a command substitution prints is never taken for the ID, even when the command
+is given it: `$(gh api … --jq 'select(.id != $RUN_ID)')` picks another run. A
+github-script script that refers to `workflow_run` anywhere is still reported,
+as in 1.4.7. The ID only names a run. It is not pull request
+content, so handing it to anything but a download is not reported and does not
+make the analysis `incomplete`.
+
 Pull request data looked up while the job runs (`gh pr view`, `gh api …/pulls`)
 counts as pull request content. For WF011 it counts as mutable, because the
 lookup happens after the approval. The finding shows where the value came from,
@@ -554,7 +642,8 @@ Expressions are parsed, not searched for text, so every spelling of a path is
 the same path: `github.event['pull_request']['head']['sha']`, any letter case,
 and `fromJSON(toJSON(github.event)).pull_request.head.sha`. Array elements are
 one element: `github.event.workflow_run.pull_requests[0].head.sha` and
-`.head_commit.id` are the triggering run's pull request commit. A pull request
+`.head_commit.id` are the triggering run's pull request commit; the list itself
+used whole is described below. A pull request
 number (`github.event.number`, `pull_request.number`, `issue.number`) counts once
 `format()` or literal text puts it in a `refs/pull/` or `pull/<number>/`
 reference. A `}}` inside a quoted string (`'a}}b'`, with `''` as an escaped quote)
@@ -612,6 +701,56 @@ runs can't be followed:
   (`checkout -b`, `switch -c`) and an archive saved apart that nothing opens.
   An unknown ref in other `git` commands and in `actions/checkout` is not
   covered.
+
+**The pull request list of a `workflow_run` event.**
+`github.event.workflow_run.pull_requests` is not event data whose content
+can't be told: each entry holds only the pull request's id, number and URL and
+the branch, commit and repository of its head and of its base. Used whole (as
+in `toJSON(github.event.workflow_run.pull_requests)` in a step's `env:`, one
+entry of it, or an entry's `head`), it is followed as far as what is read from
+it can be told:
+
+- Handed to a step that only reads it (a script, a script file, an action's
+  `env:`, `actions/github-script` through its `env:`, `$GITHUB_ENV`, a file, a
+  local action's input), it is data, and the analysis stays `complete`.
+  Written into a github-script `script:`, it is pull request content given to
+  the script input, as a named reference is: the analysis is `incomplete`
+  unless the script brings content in by it. A comparison or test
+  of it (`… != null`, `contains(toJSON(…), 'x')`) is not a value from it.
+- A value read from it whose text names the head (`jq -r '.[0].head.sha'`,
+  `.[0]["head"]["ref"]`, `prs[0].head.sha` in `actions/github-script`) is pull
+  request content: like `github.event.workflow_run.head_sha` when only the
+  commit is read, otherwise like `head_branch`, which can move. It is followed
+  as any pull request reference, and a step that brings it in is reported,
+  with the source shown as `github.event.workflow_run.pull_requests: head.sha`.
+- Any other value read from it may be the base: the base itself, a field not
+  named, or a value whose text names both ends (`select(.head.ref == "x") |
+  .base.sha`). It is not reported. When it selects what a step brings in,
+  the analysis is `incomplete`. In `actions/github-script` the list written
+  into the script as an expression is not the script naming a pull request:
+  what it reads from the list decides, as it does through `env:`. A script
+  that names the pull request in its own text (`context.payload.workflow_run`,
+  `head_sha`) is judged by that text, as before.
+- A value can leave the list in ways that are not followed: a pipe into a
+  loop, a file, an output written by a group of commands
+  (`{ …; } >> "$GITHUB_OUTPUT"`) or by a script file. So where an expression in
+  the workflow, or in local code it calls, reads the list whole, a step that
+  brings in anything that is neither a fixed value nor a value followed from
+  the list makes the analysis `incomplete`: an `actions/checkout` whose `ref`
+  or `repository` is read from an output, an input or a variable, a `git`
+  command that checks out or fetches a word that isn't fixed, or a download or
+  package install (as listed above) from a URL that isn't fixed. A later line
+  of the same script that brings in pull request content Remit can follow is
+  still reported.
+- Given in a `with:` input to an action from another repository, other than
+  `actions/checkout`, `actions/upload-artifact` and `actions/labeler`, it makes
+  the analysis `incomplete`, as other pull request content does. So does a
+  computed index into it.
+
+`github.event.workflow_run` and `github.event` used whole are still event data
+whose content can't be told. Script files are not read, so one that is handed
+the list is taken to only read it, as one handed a pull request reference is;
+so is an action from another repository that gets the list in its `env:`.
 
 Steps unchanged from the base are not reported again. Other string manipulation
 inside a script, and files passed between jobs, are still not traced.
@@ -741,7 +880,9 @@ repositories are not fetched.
 
 ## Matrices and expressions
 
-Expressions are not evaluated, with one narrow exception: a `workflow_run` job's
+Expressions are not evaluated, with two narrow exceptions. One is the
+comparison of a new job with removed ones (WF010, above), where a step's `if:`
+is reduced with each matrix row's values. The other: a `workflow_run` job's
 `if:` (or that of a job it needs) is checked for whether it rules out runs caused
 by pull requests. If the condition is definitely false whenever
 `github.event.workflow_run.event` is a pull request, review, comment, merge queue

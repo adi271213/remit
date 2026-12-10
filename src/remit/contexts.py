@@ -14,6 +14,8 @@ macos-15-intel macos-26-intel macos-14-large macos-14-xlarge macos-15-large
 macos-15-xlarge macos-26-large macos-26-xlarge""".split())
 MAX_MATRIX_ROWS = 256
 MATRIX = re.compile(r"\s*\$\{\{\s*(?i:matrix)\.(" + IDENTIFIER + r")\s*\}\}\s*")
+# The same anywhere in a text: one field of the job's matrix, alone in its expression.
+MATRIX_FIELD = re.compile(r"\$\{\{\s*(?i:matrix)\s*\.\s*(" + IDENTIFIER + r")\s*\}\}")
 # A selector that is one expression and nothing else: runs-on: ${{ cond && 'a' || 'b' }}.
 WHOLE_EXPRESSION = re.compile(r"\s*\$\{\{((?:(?!\}\}).)*)\}\}\s*", re.DOTALL)
 
@@ -106,6 +108,40 @@ def _matrix_rows(matrix):
             appended.append(item.copy())
     rows += appended
     return rows if len(rows) <= MAX_MATRIX_ROWS else None
+
+
+def matrix_rows(job) -> list | None:
+    """The rows a job's literal matrix expands to, each a mapping of casefolded field name to
+    value. None when the job has no matrix, or one that can't be read (see _matrix_rows)."""
+    matrix = _matrix(job) if isinstance(job, dict) else None
+    if not isinstance(matrix, dict):
+        return None
+    try:
+        return _matrix_rows(matrix)
+    except (AttributeError, TypeError):
+        return None  # a field name that is not text
+
+
+def in_row(value, row: dict):
+    """value (a string, or lists and mappings that hold strings) as one row of the job's matrix
+    sees it: each ${{ matrix.field }} replaced by the row's value. A field the row lacks is
+    empty, as GitHub renders it; one that holds a list or a mapping is left as written, and so
+    is every expression that does more than name one field."""
+    def replaced(match):
+        item = row.get(match.group(1).casefold())
+        if item is None:
+            return ""
+        if isinstance(item, bool):
+            return "true" if item else "false"
+        return str(item) if isinstance(item, (str, int, float)) else match.group(0)
+
+    if isinstance(value, str):
+        return MATRIX_FIELD.sub(replaced, value)
+    if isinstance(value, dict):
+        return {key: in_row(item, row) for key, item in value.items()}
+    if isinstance(value, list):
+        return [in_row(item, row) for item in value]
+    return value
 
 
 def _options(value, job, expressions=False, facts=None):

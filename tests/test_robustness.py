@@ -75,6 +75,16 @@ class LinearScanners(unittest.TestCase):
             compare(Snapshot("b", {}), Snapshot("h", head))
             self.assertLess(time.process_time() - start, 15, text[:20])
 
+    def test_a_long_run_artifacts_request_stays_fast(self):
+        # A run made of many ${{ }} that never reaches /artifacts: each one doubled the time.
+        line = "curl https://api.github.com/actions/runs/" + "${{}}" * 40 + " -o list.json"
+        job = {"runs-on": "ubuntu-latest", "env": {"RUN_ID": "${{ github.event.workflow_run.id }}"},
+               "steps": [{"run": line}]}
+        head = {".github/workflows/w.yml": repr({"on": {"workflow_run": {"workflows": ["Build"]}}, "jobs": {"a": job}})}
+        start = time.process_time()
+        compare(Snapshot("b", {}), Snapshot("h", head))
+        self.assertLess(time.process_time() - start, 5)
+
 
 class MergeBase(unittest.TestCase):
     def test_the_fork_point_of_two_branches(self):

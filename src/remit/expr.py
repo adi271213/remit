@@ -315,6 +315,21 @@ PULL_NUMBER = (
     ("github", "event", "workflow_run", "pull_requests", "*", "number"),
 )
 _CONTENT = IMMUTABLE_CONTENT + MUTABLE_CONTENT
+# The pull requests GitHub lists on a workflow_run event: the list, one entry of it, or an
+# entry's head, used whole. An entry holds only the pull request's id, number and URL and, for
+# its head and its base, the branch, commit and repository (id, name, URL), so unlike the event
+# or github.event.pull_request, whose other fields can't be told apart from these, what the
+# value holds is known. It holds the head and the base alike: what is read from it is pull
+# request content only when the head is what was read. Only these exact paths: an entry's
+# number or base is not content.
+WHOLE_CONTENT = (
+    ("github", "event", "workflow_run", "pull_requests"),
+    ("github", "event", "workflow_run", "pull_requests", "*"),
+    ("github", "event", "workflow_run", "pull_requests", "*", "head"),
+)
+# Operators and functions whose value is true or false, whatever their operands hold.
+COMPARISONS = frozenset({"==", "!=", "<", "<=", ">", ">="})
+TESTS = frozenset({"contains", "startswith", "endswith"})
 
 
 def _starts(parts: tuple, prefix: tuple) -> bool:
@@ -328,11 +343,14 @@ def _encloses(parts: tuple) -> bool:
 
 
 def content_kind(parts: tuple) -> str | None:
-    """"immutable", "mutable" or None for a canonical path."""
+    """"immutable", "mutable", "whole" (the pull request list of a workflow_run event, an entry
+    of it or an entry's head, used whole) or None for a canonical path."""
     if any(_starts(parts, prefix) for prefix in IMMUTABLE_CONTENT):
         return "immutable"
     if any(_starts(parts, prefix) for prefix in MUTABLE_CONTENT):
         return "mutable"
+    if parts in WHOLE_CONTENT:
+        return "whole"
     return None
 
 
@@ -388,6 +406,8 @@ class Analysis:
     """What one expression can carry."""
     content: list = field(default_factory=list)   # (canonical source, mutable)
     paths: list = field(default_factory=list)     # every context path it reads
+    # The sources in content that are a workflow_run event's pull request list used whole.
+    whole: list = field(default_factory=list)
     unresolved: str | None = None                 # why its event data can't be known, if it can't
     parsed: bool = True
 
@@ -407,11 +427,22 @@ def analyze(text: str) -> Analysis:
         if _event_text(text):
             result.unresolved = "an expression that could not be parsed reads event data"
         return result
-    for node in walk(tree):
+    # The tree, parents first as walk() gives it, with what each node's value is used for:
+    # compared (under a comparison, a negation or a test, so only true or false leaves it) and
+    # indexed (the base of a computed index).
+    stack = [(tree, False, False)]
+    while stack:
+        node, compared, indexed = stack.pop()
         if isinstance(node, Path):
             result.paths.append(node.parts)
             kind = content_kind(node.parts)
-            if kind:
+            if kind == "whole":
+                # Indexed by a computed value, the Index above it says why it can't be followed.
+                # Compared, only true or false is left of it.
+                if not indexed and not compared:
+                    result.content.append((dotted(node.parts), True))
+                    result.whole.append(dotted(node.parts))
+            elif kind:
                 result.content.append((dotted(node.parts), kind == "mutable"))
             elif node.parts[0] == "github" and _encloses(node.parts):
                 result.unresolved = f"{dotted(node.parts)} is used whole"
@@ -422,6 +453,17 @@ def analyze(text: str) -> Analysis:
             if isinstance(base, Path) and base.parts[0] == "github" and (
                     _encloses(base.parts) or content_kind(base.parts)):
                 result.unresolved = f"{dotted(base.parts)} is indexed by a computed value"
+            stack += [(node.index, compared, False), (node.base, compared, True)]
+        elif isinstance(node, Member):
+            stack.append((node.base, compared, indexed))
+        elif isinstance(node, Call):
+            inner = compared or node.name in TESTS
+            stack += [(arg, inner, False) for arg in reversed(node.args)]
+        elif isinstance(node, Not):
+            stack.append((node.operand, True, False))
+        elif isinstance(node, Binary):
+            inner = compared or node.op in COMPARISONS
+            stack += [(node.right, inner, False), (node.left, inner, False)]
     if result.unresolved is None:
         result.unresolved = _opaque_number(tree)
     if _pull_reference(render(tree)) and not result.content:

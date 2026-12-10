@@ -205,7 +205,9 @@ default instead, pass it in:
   `format()` is expanded. Runner and environment selections resolve only through
   direct `${{ matrix.<field> }}` references into a static matrix of up to 256
   rows, and are otherwise reported as unresolved; a `workflow_run` job's `if:` is
-  checked for whether it rules out pull request runs.
+  checked for whether it rules out pull request runs; and when WF010 compares a
+  new job with jobs removed in the same change, a step's `if:` is reduced with
+  each matrix row's values.
 - An approval gate is a job `if:` that requires a named label, an `OWNER`,
   `MEMBER` or `COLLABORATOR` author association, or a named user on every path
   to true; a permission lookup in a step; or an environment. A side of `||`
@@ -224,14 +226,27 @@ default instead, pass it in:
   changed, it makes that file's analysis `incomplete`.
 - WF010 and WF011 follow pull request references through environment variables,
   `$GITHUB_ENV`, step and job outputs, and action inputs within the repository.
+  The triggering run's ID (`github.event.workflow_run.id`) is followed the same
+  way to the step that downloads that run's artifacts, but not through what a
+  command substitution prints.
   Within a script, shell variables are followed line by line. Other string
-  manipulation, and files passed between jobs, are not traced.
+  manipulation, and files passed between jobs, are not traced. A step's own
+  `if:` does not decide whether it is reported: a conditional checkout or
+  download counts.
 - In a `pull_request_target`, `workflow_run` or `issue_comment` job, new or
   changed configuration makes the analysis `incomplete` rather than `complete`
   when pull request data reaches code in a way that can't be followed:
   - event data used whole (`toJSON(github.event)`), through a computed index,
     or in an expression that can't be parsed, reaching a script, an `env:` or
     an action;
+  - a value read from the pull request list of a `workflow_run` event
+    (`github.event.workflow_run.pull_requests`) that is not an entry's head,
+    and so may be its base, selecting what a step brings in; and, in a
+    workflow that reads that list whole, a checkout or fetch of anything, or
+    a download or package install from a URL, that is neither a fixed value
+    nor a value followed from the list. The list handed to a step that only
+    reads it doesn't count, and a value read from an entry's head is followed
+    like `github.event.workflow_run.head_sha`;
   - a pull request number passed through `fromJSON()`, or a `format()` whose
     text can't be resolved;
   - pull request content given in an input to an action other than

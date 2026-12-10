@@ -70,9 +70,62 @@ class ExpressionCanonicalForm(unittest.TestCase):
 
     def test_whole_event_and_computed_indexes_are_unresolved(self):
         for text in ("toJSON(github.event)", "github.event.pull_request", "github.event[inputs.key].head.sha",
-                     "toJSON(github)", "github.event.workflow_run.pull_requests"):
+                     "toJSON(github)", "toJSON(github.event.workflow_run)", "github.event.pull_request.head",
+                     "github.event.workflow_run.head_commit"):
             with self.subTest(text=text):
                 self.assertIsNotNone(analyze(text).unresolved)
+        self.assertEqual(analyze("github.event.workflow_run.pull_requests[matrix.index].head.sha").unresolved,
+                         "github.event.workflow_run.pull_requests is indexed by a computed value")
+
+    def test_the_runs_pull_requests_used_whole_are_marked_as_the_list(self):
+        # The list holds each pull request's id, number and URL and the branch, commit and repository
+        # of its head and of its base. Used whole it is content whose field is not known yet: it is
+        # listed in whole as well, and whoever reads a value from it decides what the value is.
+        for text, source in (("toJSON(github.event.workflow_run.pull_requests)", "pull_requests"),
+                             ("github.event.workflow_run.pull_requests", "pull_requests"),
+                             ("github.event.workflow_run.pull_requests[0]", "pull_requests.*"),
+                             ("toJSON(github.event.workflow_run.pull_requests.*.head)", "pull_requests.*.head"),
+                             ("github.event.workflow_run.pull_requests[0].head", "pull_requests.*.head"),
+                             ("github.event.workflow_run.pull_requests[0] || 'none'", "pull_requests.*")):
+            with self.subTest(text=text):
+                result = analyze(text)
+                self.assertEqual((result.content, result.whole, result.unresolved),
+                                 ([(f"github.event.workflow_run.{source}", True)],
+                                  [f"github.event.workflow_run.{source}"], None))
+        # A comparison, a negation or a test of the list is true or false, not a value from it.
+        for text in ("github.event.workflow_run.pull_requests[0] != null",
+                     "!github.event.workflow_run.pull_requests[0]",
+                     "github.event.workflow_run.pull_requests == null",
+                     "contains(toJSON(github.event.workflow_run.pull_requests), 'x')",
+                     "startsWith(toJSON(github.event.workflow_run.pull_requests[0]), '{')"):
+            with self.subTest(text=text):
+                result = analyze(text)
+                self.assertEqual((result.content, result.whole, result.unresolved), ([], [], None))
+        # A named field of the head is the content it always was, and is not the list.
+        for text, mutable in (("github.event.workflow_run.pull_requests[0].head.sha", False),
+                              ("github.event.workflow_run.pull_requests[0].head.ref", True),
+                              ("join(github.event.workflow_run.pull_requests.*.head.sha, ' ')", False),
+                              ("github.event.workflow_run.pull_requests[0].head.ref != 'main'", True)):
+            with self.subTest(text=text):
+                result = analyze(text)
+                self.assertEqual(([m for _, m in result.content], result.whole, result.unresolved),
+                                 ([mutable], [], None))
+        # Parts of an entry that are not the pull request's head stay what they were.
+        for text in ("github.event.workflow_run.pull_requests[0].number",
+                     "github.event.workflow_run.pull_requests[0].base",
+                     "github.event.workflow_run.pull_requests[0].base.sha",
+                     "github.event.workflow_run.pull_requests[0].url"):
+            with self.subTest(text=text):
+                result = analyze(text)
+                self.assertEqual((result.content, result.whole, result.unresolved), ([], [], None))
+        # A computed index is not content either way: which entry, and so whose commit, is unknown.
+        for text in ("github.event.workflow_run.pull_requests[matrix.index].head.sha",
+                     "github.event.workflow_run.pull_requests[matrix.index].base.sha",
+                     "github.event.workflow_run.pull_requests[matrix.index]"):
+            with self.subTest(text=text):
+                result = analyze(text)
+                self.assertEqual((result.content, result.whole, result.unresolved),
+                                 ([], [], "github.event.workflow_run.pull_requests is indexed by a computed value"))
 
     def test_other_event_data_is_resolved_and_carries_nothing(self):
         for text in ("github.event.pull_request.title", "github.event.pull_request.labels.*.name",

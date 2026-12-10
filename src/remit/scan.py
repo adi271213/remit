@@ -7,12 +7,12 @@ import yaml
 
 from .report import SEVERITY_ORDER, by_severity
 from .sources import MAX_FILE, Oversized, Snapshot
-from .contexts import compare_contexts, listed_names
-from .conditions import (FORK_TRIGGERS, PAYLOADS, excludes_events, excludes_fork_runs, excludes_untrusted_runs,
-                         merged_only)
+from .contexts import compare_contexts, in_row, listed_names, matrix_rows
+from .conditions import (FORK_TRIGGERS, NEVER, PAYLOADS, excludes_events, excludes_fork_runs, excludes_untrusted_runs,
+                         merged_only, remaining)
 from .checkouts import Checkout, weakened
-from .flows import (FULL_SHA, PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, gate, gate_principals,
-                    unverified_gate)
+from .flows import (FULL_SHA, PRIVILEGED_TRIGGERS, Code, Control, LocalCode, Unresolved, condition_text, gate,
+                    gate_principals, unverified_gate)
 from .expressions import IDENTIFIER
 from .yaml_limits import MAX_ALIASES, validate_graph
 
@@ -446,6 +446,304 @@ def _describe_action_moves(new_actions, lost):
                            "change: it looks moved, not added. Compare the two jobs.")
 
 
+# A value that a row of the matrix can still change after in_row(): it reads the matrix or
+# strategy context in some other way than by naming one field alone in an expression
+# (matrix.os || 'x', toJSON(matrix)).
+ROW_DEPENDENT = re.compile(r"(?i)\b(?:matrix|strategy)\b")
+# The strategy context: a row's place among the rows (job-index), their number (job-total) and
+# the strategy's settings, none of which the row's own values say.
+STRATEGY_READ = re.compile(r"(?i)\bstrategy\b")
+# What tells one job from another by its name or place: the job's id, the workflow's name,
+# file and ref, a step's id as github.action, read from the context or the environment.
+IDENTITY_READ = re.compile(r"(?i)\bgithub\s*\.\s*(?:job|workflow|action)\w*|\bGITHUB_(?:JOB|WORKFLOW|ACTION)\w*"
+                           r"|\bcontext\s*\.\s*(?:job|workflow|action)\b")
+# A step named by its id: steps.<id> or steps['<id>'].
+STEP_REFERENCE = re.compile(r"""(?i)\bsteps\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['"]([^'"]+)['"]\s*\])""")
+MATRIX_NAME = re.compile(r"(?i)\bmatrix\.(" + IDENTIFIER + ")")
+
+
+def _canonical(value) -> str | None:
+    """value as text that is the same for equal values, or None when it can't be written."""
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _needs(job) -> list:
+    needs = job.get("needs") if isinstance(job, dict) else None
+    names = [needs] if isinstance(needs, str) else needs if isinstance(needs, list) else []
+    return [name for name in names if isinstance(name, str)]
+
+
+def _needed(document: dict, job: dict) -> dict:
+    """Every job the job waits for, directly or through another, by name: what the workflow says
+    of it, or None for a name the workflow lacks."""
+    jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
+    needed, queue = {}, _needs(job)
+    while queue:
+        name = queue.pop()
+        if name not in needed:
+            needed[name] = jobs.get(name)
+            queue += _needs(jobs.get(name))
+    return needed
+
+
+def _given(mapping):
+    """A with: or env: as the step receives it: true, false, whole numbers and an empty value as
+    the text GitHub passes for them, so that a value written out and the same value taken from
+    the matrix are equal."""
+    def text(value):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return "" if value is None else str(value) if isinstance(value, int) else value
+    return {key: text(value) for key, value in mapping.items()} if isinstance(mapping, dict) else mapping
+
+
+def _runs_when(step, row: dict | None, positions: dict | None = None) -> str:
+    """The step's if: as this row of the job's matrix leaves it (see remaining()). row is None
+    for a job with no matrix, or one that can't be read. A field the row lacks is null; one that
+    holds a list or a mapping is left as written."""
+    condition = step.get("if") if isinstance(step, dict) else None
+    facts, absent = {}, set()
+    for name in MATRIX_NAME.findall(str(condition)) if row is not None and condition is not None else ():
+        key, value = "matrix." + name.casefold(), row.get(name.casefold())
+        if value is None:
+            facts[key] = ""
+            absent.add(key)
+        elif isinstance(value, (str, bool, int, float)):
+            facts[key] = value
+    return remaining(condition, facts, absent, positions)
+
+
+def _step_body(step, when: str = "") -> str | None:
+    """A step as two jobs' steps are compared: what it runs, everything it is given and when it
+    runs. Its script with its shell and directory, or its action with its with:; its env:;
+    whether a failure of it stops the job; and when, its if: as _runs_when() leaves it. Not its
+    name or its id. Of a download action's with:, name: is left out: which of the run's
+    artifacts is downloaded. Every artifact of a run that a pull request started is the pull
+    request's."""
+    if not isinstance(step, dict):
+        return _canonical(["other", step])
+    rest = [_given(step.get("env")), step.get("continue-on-error"), when]
+    if "run" in step:
+        script = "\n".join(line.rstrip() for line in str(step["run"]).strip().splitlines())
+        return _canonical(["run", script, step.get("shell"), step.get("working-directory"), *rest])
+    if isinstance(step.get("uses"), str):
+        uses, options = step["uses"].strip(), step.get("with")
+        if isinstance(options, dict) and uses.casefold().split("@", 1)[0] in DOWNLOAD_ACTIONS:
+            options = {key: value for key, value in options.items() if str(key).strip().casefold() != "name"}
+        return _canonical(["uses", uses, _given(options), *rest])
+    return _canonical(["other", step])
+
+
+def _renumbered(value, positions: dict):
+    """value (a string, or lists and mappings that hold strings) with each step named by its id
+    named by its place instead, as _runs_when() does for a condition."""
+    def replaced(match):
+        place = positions.get((match.group(1) or match.group(2)).casefold())
+        return match.group(0) if place is None else f"steps.#{place}"
+
+    if isinstance(value, str):
+        return STEP_REFERENCE.sub(replaced, value)
+    if isinstance(value, dict):
+        return {key: _renumbered(item, positions) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_renumbered(item, positions) for item in value]
+    return value
+
+
+def _instances(document: dict, job: dict, also=(), identity=None) -> frozenset | None:
+    """The job as each row of its matrix runs it, each as (how it starts, its steps in order,
+    the row when something compared still depends on it). One, as written, for a job without a
+    matrix or with one that can't be read. None when part of the job can't be written.
+
+    How it starts: its condition, the jobs it needs (each with everything it says, and the jobs
+    those need), its runner, container, services and environment, and the defaults and env: its
+    steps get from the job and the workflow. Its steps: see _step_body; a step that can never
+    run in the row is left out, and the others are told apart by their place, not their id.
+    also: texts compared outside this function (the conditions of the steps that bring content
+    in, the local code the job reaches); when one depends on the row, so does the instance. When
+    anything compared reads the strategy context, the whole strategy is part of each instance
+    with the row: two matrices whose rows are listed in another order give a row another
+    job-index. identity: the job's name, its workflow's name and file, part of each instance
+    when anything compared reads them (github.job, github.workflow), since they are not the
+    same for a job under another name or in another file. A step named by its id elsewhere in a
+    step (steps.<id>.outputs) is named by its place, as in a condition.
+    """
+    needed = _needed(document, job)
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    rows = matrix_rows(job) if matrix is not None else None
+    found = set()
+    for row in rows or [None]:
+        seen = job if row is None else in_row(job, row)
+        start = _canonical([condition_text(job.get("if")), sorted(_needs(job)), needed, seen.get("runs-on"),
+                            seen.get("container"), seen.get("services"), seen.get("environment"),
+                            document.get("defaults"), seen.get("defaults"), _given(document.get("env")),
+                            _given(seen.get("env"))])
+        if isinstance(job.get("uses"), str):  # a call of a reusable workflow
+            body = [_canonical(["calls", seen["uses"].strip(), _given(seen.get("with")), seen.get("secrets")])]
+        else:
+            steps = job.get("steps") if isinstance(job.get("steps"), list) else []
+            run = [(written, step) for written, step in zip(steps, seen.get("steps") if steps else [])
+                   if _runs_when(written, row) != NEVER]
+            positions = {str(written["id"]).casefold(): place for place, (written, _) in enumerate(run)
+                         if isinstance(written, dict) and isinstance(written.get("id"), (str, int))}
+            body = [_step_body(_renumbered(step, positions), _runs_when(written, row, positions))
+                    for written, step in run]
+        if start is None or None in body:
+            return None
+        mark = []
+        texts = (start, *body, *also)
+        if matrix is not None and row is None:
+            mark = ["matrix", matrix]  # it can't be read: only the same matrix is the same job
+        elif matrix is not None and any(STRATEGY_READ.search(text) for text in texts):
+            mark = ["row", row, strategy]
+        elif matrix is not None and any(ROW_DEPENDENT.search(text) for text in texts):
+            mark = ["row", row]
+        if any(IDENTITY_READ.search(text) for text in texts):
+            mark += ["identity", identity]
+        mark = _canonical(mark) if mark else ""
+        if mark is None:
+            return None
+        found.add((start, tuple(body), mark))
+    return frozenset(found)
+
+
+def _fetch_identity(fetch, path: str, triggers) -> tuple:
+    """A source as two jobs' sources are compared: what it brings in, the step's own condition,
+    where it is when it is in local code, and whether a later step that can run it was seen for
+    the triggers."""
+    runner = next((text for text, condition in fetch.runners if not excludes_events(condition, triggers)), None) \
+        if fetch.runners else fetch.runner
+    return (fetch.kind, " ".join(fetch.ref.split()).casefold(), bool(fetch.mutable), fetch.unsafe, fetch.when,
+            "" if fetch.file == path else f"{fetch.file}:{fetch.line}", runner is not None)
+
+
+def _access(document, job, defaults):
+    """A job's token permissions (None for the repository's default, which can't be seen) and the
+    secrets it names, or None when either can't be read. A job with an environment waits for an
+    approval, so it is never compared this way."""
+    try:
+        scope = _scope(document, job, defaults)
+        secrets, dynamic = _secret_refs(document, job)
+    except ValueError:
+        return None
+    return None if dynamic else (scope, frozenset(secrets))
+
+
+def _within(new, old) -> bool:
+    """True when a job with the access new can use nothing that a job with the access old could not."""
+    if new is None or old is None:
+        return False
+    (scope, secrets), (old_scope, old_secrets) = new, old
+    if scope is None:
+        token = old_scope is None  # the same unseen default on both sides
+    else:
+        # Against a default that can't be seen, only what GitHub's narrowest default allows is no more.
+        ceiling = MINIMUM_DEFAULT if old_scope is None else old_scope
+        token = all(LEVELS[level] <= LEVELS[ceiling[name]] for name, level in scope.items())
+    return token and ("*" in old_secrets or secrets <= old_secrets)
+
+
+def _uses_of(job) -> list[str]:
+    """The uses: of a job that calls a reusable workflow, or of each of its steps."""
+    found = [job.get("uses")] if isinstance(job, dict) else []
+    steps = job.get("steps") if isinstance(job, dict) and isinstance(job.get("steps"), list) else []
+    found += [step.get("uses") for step in steps if isinstance(step, dict)]
+    return [uses for uses in found if isinstance(uses, str)]
+
+
+def _runs_unread_code(path: str, text: str) -> bool:
+    """True for a local action's action.yml whose action runs code this comparison doesn't read:
+    a JavaScript or Docker action, or a composite action that runs files from its directory."""
+    if not path.casefold().endswith(("action.yml", "action.yaml")):
+        return False
+    if ACTION_PATH.search(text):
+        return True
+    try:
+        runs = load_yaml(text)[0].get("runs")
+    except (ValueError, AttributeError, yaml.YAMLError, RecursionError):
+        return True
+    return not isinstance(runs, dict) or str(runs.get("using", "")).strip().casefold() != "composite"
+
+
+# A composite action's own directory, from which it may run files.
+ACTION_PATH = re.compile(r"(?i)\bGITHUB_ACTION_PATH\b|\bgithub\s*\.\s*action_path\b")
+
+
+def _job_profile(document: dict, job: dict, path: str, name: str, triggers, fetches, access, local) -> dict:
+    """What a removed job and a new one are compared by, to tell a job that moved from one that
+    brings pull request content somewhere new. local: the local files the job reaches, each with
+    its text, or None when one can't be read."""
+    on = document.get("on")
+    also = [fetch.when for fetch in fetches if fetch.when] + list((local or {}).values())
+    identity = [name, document.get("name") if isinstance(document.get("name"), str) else None, path]
+    return {
+        "triggers": frozenset(triggers),
+        # Each trigger with all its settings: the workflows a workflow_run follows, the activity
+        # types a pull_request_target runs on.
+        "settings": {trigger: _canonical(on.get(trigger) if isinstance(on, dict) else None)
+                     for trigger in triggers},
+        "access": access,
+        "sources": frozenset(_fetch_identity(fetch, path, triggers) for fetch in fetches),
+        "local": local,
+        "instances": _instances(document, job, also, identity),
+    }
+
+
+def _same_exposure(new: dict, old: dict) -> bool:
+    """True when the new job is exposed to nothing the removed job old was not: it runs on no
+    trigger and no trigger setting old did not, can use no token permission or secret old could
+    not, reaches the same local files, unchanged, and brings in nothing that old did not bring
+    in the same way."""
+    return (new["triggers"] <= old["triggers"]
+            and all(new["settings"][trigger] is not None and new["settings"][trigger] == old["settings"].get(trigger)
+                    for trigger in new["triggers"])
+            and _within(new["access"], old["access"])
+            and new["sources"] <= old["sources"]
+            and new["local"] is not None and new["local"] == old["local"])
+
+
+def _describe_fetch_moves(new_fetches, lost):
+    """Reword a new job's WF010 when jobs removed in this change did the same.
+
+    A job that is renamed, merged with others into a matrix or moved to another file takes its
+    checkout or artifact download with it: pull request content reaching a privileged job is
+    then not new, and the reviewer should compare the jobs. That is said only when the new job,
+    in every row of its matrix, is a removed job step for step (see _instances), starting the
+    same way, and is exposed to nothing that job was not (see _same_exposure). And only of jobs
+    that wait for no label, approval, check or merge: lost holds only such jobs, and a new job
+    that waits for one has its own wording. Content that meets a write token, a secret, a runner
+    or another script for the first time is new, wherever each came from. Same preference order
+    as _describe_moves.
+    """
+    names = {entry[2] for entry in new_fetches}
+
+    def preference(holder, name, path):
+        return holder[1] != name, holder[1] in names, -_shared_prefix(holder[0], path), holder
+
+    for item, path, name, profile, opening, moved in new_fetches:
+        same = [(file, job, held["instances"]) for file, job, held in lost
+                if held["instances"] and _same_exposure(profile, held)]
+        chosen = set()
+        for instance in profile["instances"] or [None]:
+            holders = [(file, job) for file, job, instances in same if instance in instances]
+            if not holders:
+                break
+            chosen.add(min(holders, key=lambda holder: preference(holder, name, path)))
+        else:
+            file, job = min(chosen, key=lambda holder: preference(holder, name, path))
+            where = "" if file == path else f" in {file}"
+            others = len(chosen) - 1
+            also = f" and {others} other removed job{'s' if others > 1 else ''}" if others else ""
+            item["movedFrom"] = {"file": file, "job": job}
+            item["message"] = (f"{moved}, as job {job}{where}{also} did before this change: it looks moved, not "
+                               f"added. Compare the {'jobs' if others else 'two jobs'}"
+                               + item["message"][len(opening):])
+
+
 def _shared_prefix(first: str, second: str) -> int:
     """Length of the common start of two file names: pr-labeler.yml and pr-labeler-apply.yml."""
     first, second = first.rsplit("/", 1)[-1], second.rsplit("/", 1)[-1]
@@ -601,7 +899,9 @@ def _merge_shared(findings: list) -> list:
         if "workflow" not in item or item["job"] is None:
             order.append(item)
             continue
-        key = (item["rule"], item["file"], item["line"], json.dumps(item["after"], sort_keys=True))
+        # A job whose finding reads as moved is not merged with one whose finding is new.
+        key = (item["rule"], item["file"], item["line"], json.dumps(item["after"], sort_keys=True),
+               json.dumps(item.get("movedFrom"), sort_keys=True))
         if key not in merged:
             merged[key] = {**item, "jobs": [{"workflow": item["workflow"], "job": item["job"]}]}
             order.append(merged[key])
@@ -710,6 +1010,57 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             return False
         return any(base_local.text(dep) != head_local.text(dep) for dep in paths)
 
+    def privileged(document, exists, job_name):
+        """The privileged triggers through which a job can receive pull request content."""
+        try:
+            found = set(_triggers(document)) & set(PRIVILEGED_TRIGGERS) if exists else set()
+        except ValueError:
+            return set()
+        # A job whose condition (or a needed job's) rules out every run that carries
+        # untrusted content (a fork's pull request, unmerged for pull_request_target)
+        # never receives pull request content through that trigger.
+        for trigger in ("workflow_run", "pull_request_target", "issue_comment"):
+            if trigger in found and excludes_untrusted_runs(document, job_name, trigger) \
+                    and not (trigger == "pull_request_target" and merged_only(document, job_name)):
+                found.discard(trigger)
+        return found
+
+    def waits_for_merge(document, job_name, triggers):
+        """True for a job that pull_request_target starts for a fork only once its pull request is
+        merged (privileged() keeps that trigger for such a job, and drops it for any other job that
+        keeps untrusted runs out)."""
+        return "pull_request_target" in triggers \
+            and excludes_untrusted_runs(document, job_name, "pull_request_target")
+
+    def reached(local, document, job_name, job):
+        """The local files a job and the jobs it waits for reach (reusable workflows and local
+        actions, and what those reach), each with its text. None when one can't be read."""
+        waited = {name: needed for name, needed in _needed(document, job).items() if isinstance(needed, dict)}
+        # Local code chosen by an expression (uses: ./actions/${{ matrix.kind }}) is not followed.
+        if any("${{" in uses for each in (*waited.values(), job) for uses in _uses_of(each)):
+            return None
+        try:
+            paths = local.dependencies({"env": document.get("env"), "jobs": {**waited, job_name: job}})
+        except (ValueError, yaml.YAMLError, RecursionError):
+            return None
+        texts = {dep: local.text(dep) for dep in paths}
+        if not all(isinstance(text, str) for text in texts.values()):
+            return None
+        # An action whose code is not in what is compared: a JavaScript or Docker action, or a
+        # composite one that runs files from its own directory. Its code can change unseen.
+        return None if any(_runs_unread_code(dep, text) for dep, text in texts.items()) else texts
+
+    def lost_fetch(file, document, job_name, job, fetches):
+        """Record what a removed job brought in under a privileged trigger while waiting for no
+        one: (file, job, what it is compared by)."""
+        triggers = privileged(document, True, job_name)
+        if not fetches or not triggers or waits_for_merge(document, job_name, triggers) \
+                or gate(document, job, triggers) or unverified_gate(document, job, triggers):
+            return
+        lost_fetches.append((file, job_name, _job_profile(
+            document, job, file, job_name, triggers, fetches, _access(document, job, defaults),
+            reached(base_local, document, job_name, job))))
+
     # Jobs that lose access in this change (removed, or with narrower permissions), with what
     # they had, and the WF001 findings of new jobs: a split that moves a job's access into a new
     # file says so.
@@ -718,6 +1069,8 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
     # findings, so a job that moves into another file reads as moved rather than adding them anew.
     lost_secrets, new_secret_refs = [], []
     lost_actions, new_actions = [], []
+    # Pull request content a removed job brought in (WF010), and the new jobs' findings, likewise.
+    lost_fetches, new_fetches = [], []
     for path in sorted(head.files):
         # A renamed workflow is compared with its old self: quiet unless the local code it
         # reaches changed.
@@ -770,10 +1123,11 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 rem_secrets = set()
             if rem_secrets:
                 lost_secrets.append((base_path, rem_name, rem_secrets))
-            rem_targets = {c.target for c in workflow_flows["base"].get(rem_name, ([], [], []))[0]
-                           if isinstance(c, Code)}
+            rem_codes, rem_fetches, _ = workflow_flows["base"].get(rem_name, ([], [], []))
+            rem_targets = {c.target for c in rem_codes if isinstance(c, Code)}
             if rem_targets:
                 lost_actions.append((base_path, rem_name, rem_targets))
+            lost_fetch(base_path, before, rem_name, rem_job, rem_fetches)
         try:
             old_triggers = _triggers(before) if base.files.get(base_path) is not None else set()
             new_triggers = _triggers(after)
@@ -994,23 +1348,10 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                         new_actions.append((item, path, name, code.target, code.uses, via))
 
             # WF010 / WF011: pull request content brought into a privileged workflow.
-            def privileged(document, exists, job_name=name):
-                try:
-                    found = set(_triggers(document)) & set(PRIVILEGED_TRIGGERS) if exists else set()
-                except ValueError:
-                    return set()
-                # A job whose condition (or a needed job's) rules out every run that carries
-                # untrusted content (a fork's pull request, unmerged for pull_request_target)
-                # never receives pull request content through that trigger.
-                for trigger in ("workflow_run", "pull_request_target", "issue_comment"):
-                    if trigger in found and excludes_untrusted_runs(document, job_name, trigger) \
-                            and not (trigger == "pull_request_target" and merged_only(document, job_name)):
-                        found.discard(trigger)
-                return found
-            head_triggers = privileged(after, True)
+            head_triggers = privileged(after, True, name)
             if not head_triggers:
                 continue
-            base_triggers = privileged(before, base.files.get(base_path) is not None and old_job is not None)
+            base_triggers = privileged(before, base.files.get(base_path) is not None and old_job is not None, name)
             # A pull_request_target job that runs for a fork only once the pull request is merged
             # trusts the merged commit, not a branch its author can still push to.
             merged_gate = head_triggers == {"pull_request_target"} \
@@ -1050,10 +1391,19 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
             capability_text = "; ".join(capabilities) or "a read-only token"
             trigger_text = ", ".join(sorted(head_triggers))
             # allow-unsafe-pr-checkout on each base checkout, to report one that newly opts out.
-            old_unsafe = {keyed(f, base_gate): f.unsafe for f in flows["base"][1]} if base_triggers else {}
+            old_unsafe = {}
+            for fetch in flows["base"][1] if base_triggers else ():
+                old_unsafe[keyed(fetch, base_gate)] = old_unsafe.get(keyed(fetch, base_gate)) or fetch.unsafe
+            # Each source once. Of several checkouts of one reference, the one that opts out of
+            # actions/checkout's refusal stands for all of them: that is what has to be said.
+            sources = {}
+            for fetch in flows["head"][1]:
+                key = keyed(fetch, head_gate)
+                if key not in sources or (fetch.unsafe and not sources[key].unsafe):
+                    sources[key] = fetch
             seen = set()
             pending = []  # this job's WF010 findings, merged into one below
-            for fetch in flows["head"][1]:
+            for fetch in sources.values():
                 if merged_gate and not fetch.mutable:
                     continue
                 # The step cited as running the content: the first whose if: allows a trigger.
@@ -1089,6 +1439,7 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                     # A job that waits for a person and checks out the commit they approved: the content is
                     # still run with privileges, but only after review. Hardening, not an open pwn request.
                     gated = head_gate is not None and not lost_gate and not fetch.mutable
+                    plain = None  # (the opening, the same without "now") when nothing else is said in it
                     if gated:
                         after_value["gate"] = head_gate
                     if lost_gate and widened:
@@ -1111,8 +1462,9 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                         opening = (f"Job {name} runs on {trigger_text} and waits for {head_check} before it "
                                    f"{'' if _audit else 'now '}brings in pull request content ({fetch.ref}){via}")
                     else:
-                        opening = (f"Job {name} runs on {trigger_text} and {'' if _audit else 'now '}brings in pull "
-                                   f"request content ({fetch.ref}){via}")
+                        brings = f"brings in pull request content ({fetch.ref}){via}"
+                        opening = f"Job {name} runs on {trigger_text} and {'' if _audit else 'now '}{brings}"
+                        plain = (opening, f"Job {name} runs on {trigger_text} and {brings}")
                     checked = head_check is not None and not lost_gate
                     advice = (" Confirm that check passes only once a maintainer has approved this exact commit: "
                               "if it does not, anyone who opens a pull request runs code with these privileges."
@@ -1120,11 +1472,16 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                                  if fetch.mutable else "")) if checked else ""
                     pending.append((fetch, after_value, f"{opening}. The job has {capability_text}. "
                                     + _execution_text(runner, fetch) + unsafe_text + advice,
-                                    "low" if gated else "medium" if checked else "high"))
-            # One WF010 per job: the most severe source leads, the others are listed with it.
+                                    "low" if gated else "medium" if checked else "high", plain))
+            # One WF010 per job: the most severe source leads, the others are listed with it. Among
+            # equals, a download found only by following the run's id comes after the sources that
+            # name the pull request or the run themselves, so it never takes a finding's lead (and
+            # with it the finding's identity) from a source that was reported before run ids were
+            # followed.
             if pending:
-                pending.sort(key=lambda item: (SEVERITY_ORDER[item[3]], item[0].line is None, item[0].line or 0))
-                fetch, after_value, message, severity = pending[0]
+                pending.sort(key=lambda item: (SEVERITY_ORDER[item[3]], item[0].followed,
+                                               item[0].line is None, item[0].line or 0))
+                fetch, after_value, message, severity, plain = pending[0]
                 others = pending[1:]
                 if others:
                     after_value["alsoBringsIn"] = [
@@ -1133,8 +1490,14 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                                        + (f" {f.line}" if f.line else "") + ")" for f, *_ in others)
                     message += f" The job also brings in pull request content elsewhere: {listed}."
                 # The most severe leads after sorting; nothing listed with it is worse.
-                finding("WF010", fetch.file, name, None, after_value, message, fetch.line, workflow=path,
-                        severity=severity)
+                item = finding("WF010", fetch.file, name, None, after_value, message, fetch.line, workflow=path,
+                               severity=severity)
+                # A new job that waits for no one: a removed job may have brought the same content in.
+                if old_job is None and not _audit and all(entry[4] for entry in pending) \
+                        and not waits_for_merge(after, name, head_triggers):
+                    new_fetches.append((item, path, name, _job_profile(
+                        after, new_job, path, name, head_triggers, flows["head"][1], _access(after, new_job, defaults),
+                        reached(head_local, after, name, new_job)), *plain))
             elif old_job is not None and (granted or new_value is None or unreadable_permissions):
                 # WF003: a privileged job that kept forks' pull requests out, or waited for a
                 # person, no longer does. It runs no pull request content (that is WF010), but
@@ -1217,12 +1580,15 @@ def compare(base: Snapshot, head: Snapshot, defaults=None, *, repository: str | 
                 rem_secrets = set()
             if rem_secrets:
                 lost_secrets.append((path, rem_name, rem_secrets))
-            rem_targets = {c.target for c in flows.get(rem_name, ([], [], []))[0] if isinstance(c, Code)}
+            rem_codes, rem_fetches, _ = flows.get(rem_name, ([], [], []))
+            rem_targets = {c.target for c in rem_codes if isinstance(c, Code)}
             if rem_targets:
                 lost_actions.append((path, rem_name, rem_targets))
+            lost_fetch(path, doc, rem_name, rem_job, rem_fetches)
     _describe_moves(new_grants, removed_grants)
     _describe_secret_moves(new_secret_refs, lost_secrets)
     _describe_action_moves(new_actions, lost_actions)
+    _describe_fetch_moves(new_fetches, lost_fetches)
     report["findings"] = _merge_shared(report["findings"])
     if report["inheritedComparisons"]:
         report["assumptions"].append(
