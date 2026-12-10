@@ -1,5 +1,114 @@
 # Changelog
 
+## Unreleased
+
+From running Remit 1.4.7 on 121 more open pull requests, found by searching
+GitHub for pull requests about `pull_request_target` and `workflow_run`
+workflows. It reported 423 findings in 64 of them. Four reports were wrong in
+three ways: a download of the triggering run's artifact was missed, a finding
+called a download new in a job that removed jobs had been merged into, and two
+analyses were called `incomplete` over a list whose content is known. Two
+reviews of the fixes found cases next to them that had to stay right, and two
+older mistakes, fixed here as well. With the fixes, those 121 diffs differ only
+in the four reports: one finding more, one reworded, and two analyses
+`complete` instead of `incomplete`. Audited, five differ: the same new finding,
+one of the two analyses `complete` (the other has one diagnostic fewer), a
+diagnostic with a more precise reason, and two findings that now also list a
+download followed into a local action. The 52 reports of the previous round are
+the same, as diffs and as audits, and so is the 74-case replay.
+
+- **WF010 follows the triggering run's ID to the download.** A `workflow_run`
+  job that passed `github.event.workflow_run.id` to a reusable workflow, where
+  `actions/download-artifact` was given `run-id: ${{ inputs.run_id }}`, was not
+  reported: a download counted as the triggering run's only when its own step
+  named `workflow_run`. The ID is now followed the way a pull request reference
+  is: through workflow, job and step `env:`, `$GITHUB_ENV`, step and job
+  outputs, and the inputs of local composite actions and reusable workflows
+  (with declared defaults, and a composite action's outputs and `$GITHUB_ENV`
+  writes back to its caller). It counts where it selects a run's artifacts:
+  `actions/download-artifact`'s `run-id`, the run `gh run download` names, a
+  script that requests `/actions/runs/<run>/artifacts` and then downloads, and
+  `downloadArtifact` in `actions/github-script` when a `run_id` the script
+  passes is the ID, written there or set from it in a script variable. A
+  variable given something else no longer holds it: in an `env:` mapping any
+  other value replaces it, and in a script or `$GITHUB_ENV` a value Remit can
+  read does (a literal, `github.run_id`, `$GITHUB_RUN_ID`), while one it can't
+  read leaves the variable as it was. What a command substitution prints is
+  never taken for the ID, even when the command is given it
+  (`select(.id != $RUN_ID)` picks another run). The ID only names a run. It is
+  not pull request content, so handing it to anything but a download reports
+  nothing and leaves the analysis `complete`. A download that lands apart from
+  the job's code and is only read is still quiet. In a job that was already
+  reported, a download found this way comes after the job's other sources of
+  the same severity, so it is listed in `alsoBringsIn` and the code scanning
+  alert stays the same alert.
+- **WF010 says when a download or checkout moved with its job.** Five jobs that
+  each downloaded the triggering run's artifact were merged into one matrix
+  job, and the finding said the new job "now brings in pull request content",
+  beside WF004 and WF009 findings for the same job that already said "looks
+  moved, not added". WF010 now says so too and names a removed job in
+  `movedFrom`: "Job upload runs on workflow_run and brings in pull request
+  content (actions/download-artifact), as job upload-api and 4 other removed
+  jobs did before this change: it looks moved, not added. Compare the jobs."
+  The severity and the recorded `after` are unchanged, so a code scanning alert
+  keeps its fingerprint. This is said only when, in every row of its matrix,
+  the new job is one of the removed jobs step for step: the same steps in the
+  same order, each running the same script or action with the same inputs and
+  `env:` under the same condition, in a job that starts the same way (its
+  `if:`, the jobs it waits for, runner, container, services, environment,
+  `defaults` and `env:`). And only when the new job gains nothing on the way:
+  no trigger or trigger setting, token permission or secret that the removed
+  job did not have, no source it did not bring in the same way, and the same
+  local actions and reusable workflows, unchanged. A step that names another by
+  its id is compared by that step's place, a matrix row read whole
+  (`toJSON(matrix)`) or in a local action counts as read, and a job that reads
+  its own name or its workflow's (`github.job`, `github.workflow`) must keep
+  both. A job that reaches local code the comparison can't read (a JavaScript
+  or Docker action, a file a composite action runs from its own directory, an
+  action chosen by an expression) is reported as new. Jobs that wait for a
+  label, an approval, a check in a needed job or a merge are not compared. When
+  one removed job ran an artifact with a read-only token and another held the
+  write token, the job that replaces both is still reported as new.
+- **`github.event.workflow_run.pull_requests` used whole no longer makes the
+  analysis incomplete by itself.** A step given
+  `toJSON(github.event.workflow_run.pull_requests)`, to find the pull request a
+  run belongs to, made the analysis `incomplete`, as `toJSON(github.event)`
+  does. Unlike the event, that list holds nothing but pull request references:
+  each entry is the pull request's id, number and URL and the branch, commit
+  and repository of its head and of its base. A step that only reads it now
+  leaves the analysis `complete`. A value read from it that names the head
+  (`jq -r '.[0].head.sha'`, `prs[0].head.ref`) is followed like
+  `github.event.workflow_run.head_sha` or `head_branch`, and a step that brings
+  it in is reported as WF010. In a job that was already reported, it comes
+  after the job's other sources of the same severity, so the code scanning
+  alert stays the same alert. Any other value read from it may be the base: it
+  is not reported, and when it selects what a step brings in, the analysis is
+  `incomplete`; a later line of the same script that brings in the pull
+  request's head is still reported. A value can also leave the list in ways
+  Remit does not follow (a pipe into a loop, a file, an output written by a
+  group of commands or by a script file), so in a workflow that reads the list
+  whole, a checkout or fetch of anything, or a download or package install from
+  a URL, that is neither a fixed value nor a value followed from the list makes
+  the analysis `incomplete` too. Given in an input to an action
+  from another repository, the list still makes the analysis `incomplete`, as
+  other pull request content does, and so does a computed index into it.
+  `github.event.workflow_run` and `github.event` used whole are unchanged.
+  This changes one expectation of 1.4.7's tests, which asserted that the list
+  used whole is event data whose content can't be told.
+- **Of two checkouts of one pull request reference, the one that opts out is
+  reported.** When a job checked out the same reference twice, only the first
+  checkout was looked at. If only the second set
+  `allow-unsafe-pr-checkout: true`, the finding did not say so, and a job that
+  already set it on one of them was reported as newly setting it when its
+  steps were reordered. The checkout that sets it now stands for the others.
+- **A request that only deletes is not a download.** In a `workflow_run` job,
+  a script that looked up the triggering run's artifacts with `gh api` and
+  deleted them with `curl -X DELETE` was reported as bringing in pull request
+  content. A command that only deletes (`-X DELETE`, `--request DELETE`,
+  `--method=DELETE`) is no longer counted as a download. Another command in
+  the script that downloads still is, and so, as before, is a `curl` that
+  lists the run's artifacts.
+
 ## Version 1.4.7 — 2026-12-09
 
 From running Remit 1.4.6 on 52 more open pull requests that move

@@ -351,6 +351,112 @@ def excludes_events(condition, events) -> bool:
     return bool(events) and _false_for_all(condition, [{"github.event_name": event} for event in events])
 
 
+STATUS_CHECKS = STATUS_FUNCTIONS | {"success"}
+ALWAYS, NEVER = "true", "false"
+_STEP_ID = re.compile(r"steps\.([a-z0-9_-]+)(?=\.|$)")
+_PLACEHOLDER = re.compile(r"\{\{|\}\}|\{(\d+)\}")
+
+
+def _formatted(args) -> str | None:
+    """format() of settled arguments that are all text, or None when it is not worked out here."""
+    if not args or any(arg[0] != "lit" or not isinstance(arg[1], str) for arg in args):
+        return None
+    values = [arg[1] for arg in args[1:]]
+    try:
+        return _PLACEHOLDER.sub(lambda m: m.group(0)[0] if m.group(1) is None else values[int(m.group(1))],
+                                args[0][1])
+    except IndexError:
+        return None
+
+
+def _reads(node, names) -> bool:
+    """True when the parsed condition reads one of the named properties."""
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, tuple):
+            if current and current[0] == "prop" and current[1] in names:
+                return True
+            pending.extend(part for part in current[1:] if isinstance(part, (tuple, list)))
+    return False
+
+
+def _settle(node, facts, absent, positions, truth: bool):
+    """node with everything the facts decide worked out, and the rest as written.
+
+    truth: only whether the value is truthy matters (the condition itself, an operand of !, and
+    the operands of && and || under such a place). There a decided operand of && or || is
+    dropped or decides it, and nested chains are one chain. Elsewhere a value is replaced only
+    by the literal it is known to be. A property in absent is null, which the facts hold as an
+    empty text: it behaves the same in every comparison, but it is never written as one.
+    """
+    value = _evaluate(node, facts)
+    if truth:
+        known = _truth(value)
+        if known is not UNKNOWN:
+            return ("lit", known)
+    elif not any(value is unknown for unknown in _UNKNOWNS) and _kind(value) != "other":
+        if node[0] == "prop" and node[1] in absent:
+            return ("absent",)
+        if value != "" or not _reads(node, absent):
+            return ("lit", value)
+    kind = node[0]
+    if kind == "prop":
+        match = _STEP_ID.match(node[1])
+        if match and match.group(1) in positions:
+            return ("prop", f"steps.#{positions[match.group(1)]}{node[1][match.end():]}")
+        return node
+    if kind == "call":
+        args = [_settle(arg, facts, absent, positions, False) for arg in node[2]]
+        text = _formatted(args) if node[1] == "format" else None
+        return ("call", node[1], args) if text is None else ("lit", text)
+    if kind == "not":
+        inner = _settle(node[1], facts, absent, positions, True)
+        return ("lit", not inner[1]) if inner[0] == "lit" else ("not", inner)
+    if kind in ("and", "or"):
+        if not truth:
+            return (kind, [_settle(operand, facts, absent, positions, False) for operand in node[1]])
+        decisive, parts = kind == "or", []
+        for operand in node[1]:
+            part = _settle(operand, facts, absent, positions, True)
+            if part[0] == "lit":
+                if part[1] is decisive:
+                    return part
+            else:
+                parts += part[1] if part[0] == kind else [part]
+        return ("lit", not decisive) if not parts else parts[0] if len(parts) == 1 else (kind, parts)
+    if kind == "cmp":
+        return ("cmp", _settle(node[1], facts, absent, positions, False),
+                [(operator, _settle(operand, facts, absent, positions, False)) for operator, operand in node[2]])
+    return node
+
+
+def remaining(condition, facts: dict | None = None, absent=(), positions: dict | None = None) -> str:
+    """What is left of a step's if: once the facts are known, as text that is the same for two
+    conditions only when the steps run in the same cases: NEVER for a step that can't run,
+    ALWAYS for one that runs whatever happened before it, otherwise the condition with every
+    part the facts decide worked out.
+
+    facts: context path (casefolded, as in matrix.os) to value. absent: the paths among them
+    that are null. positions: step id (casefolded) to the step's place in the job, so that a
+    condition that reads an earlier step is the same under another id. A condition that names
+    no status function has GitHub's success() added, so no condition and `true` are the same.
+    A condition that can't be read is compared as it is written.
+    """
+    tree = ("lit", True) if condition is None or condition == "" else _parse(condition)
+    if tree is None:
+        return json.dumps(["raw", " ".join(str(condition).split())])
+    if not _calls(tree) & STATUS_CHECKS:
+        tree = ("and", [("call", "success", []), tree])
+    try:
+        left = _settle(tree, facts or {}, frozenset(absent), positions or {}, True)
+    except RecursionError:  # not expected within the parser's budgets
+        return json.dumps(["raw", " ".join(str(condition).split())])
+    return json.dumps(left[1] if left[0] == "lit" else left)
+
+
 def merged_only(document: dict, name: str) -> bool:
     """True when a pull_request_target job is excluded for forks only because it requires the
     pull request to be merged: then the content is trusted only at the commit that was merged."""

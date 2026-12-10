@@ -17,8 +17,8 @@ from .checkouts import Checkout
 from .conditions import FORK_TRIGGERS, blocking_outputs
 from .expr import analyze, expression_spans, requires_label, requires_trusted_commenter, trusted_commenters
 from .artifacts import default_destination, inline, lands_apart, stays_data
-from .shell import (dynamic_code, git_subcommands, shell_assignments, without_comments, without_data_heredocs,
-                    without_new_branch_names)
+from .shell import (MAX_SUBSTITUTION_DEPTH, commands, dynamic_code, git_subcommands, shell_assignments,
+                    without_comments, without_data_heredocs, without_new_branch_names)
 from .sources import Snapshot, safe_relative
 
 # Triggers whose runs hold the base repository's secrets and write token while
@@ -111,6 +111,26 @@ RUN_DOWNLOAD = re.compile(r"\bgh\s+run\s+download\b", re.IGNORECASE)
 # A script that looks up a run's artifacts through the REST API and downloads one.
 ARTIFACT_API = re.compile(r"/actions/runs/[^\s/]+/artifacts|/actions/artifacts/|archive_download_url", re.IGNORECASE)
 JS_ARTIFACT_DOWNLOAD = re.compile(r"\bdownloadArtifact\s*\(", re.IGNORECASE)
+# The id of the run that triggered a workflow_run workflow. It is not pull request content: it
+# selects that run's artifacts, so it is followed (through environment variables, outputs and
+# inputs) only to the step that downloads them.
+RUN_ID = ("github", "event", "workflow_run", "id")
+RUN_ID_REF = re.compile(r"github\s*\.\s*event\s*\.\s*workflow_run\s*\.\s*id\b", re.IGNORECASE)
+JS_RUN_ID = re.compile(r"payload\s*\.\s*workflow_run\s*\.\s*id\b")
+# The id of the run the job itself is part of: the other run a variable is commonly given.
+CURRENT_RUN = re.compile(r"\$\{\{\s*(?i:github\s*\.\s*run_id)\s*\}\}|\$\{GITHUB_RUN_ID\}"
+                         r"|\$GITHUB_RUN_ID(?![A-Za-z0-9_])")
+# The run whose artifacts a REST request lists: /actions/runs/<run>/artifacts.
+RUN_ARTIFACTS = re.compile(r"/actions/runs/((?:\$\{\{[^}]*\}\}|[^\s/])+)/artifacts", re.IGNORECASE)
+# A request that deletes: never a download.
+HTTP_DELETE = re.compile(r"(?:-X\s*|--request[=\s]+|--method[=\s]+)['\"]?DELETE\b", re.IGNORECASE)
+# gh run download's options that take a value: the word after one is not the run.
+GH_DOWNLOAD_VALUE_OPTIONS = frozenset({"-n", "--name", "-p", "--pattern", "-D", "--dir", "-R", "--repo"})
+# run_id: <value> in a github-script script.
+JS_RUN_PROPERTY = re.compile(r"\brun_id\s*:\s*([^,}\n]+)")
+# { run_id } or { ..., run_id, ... }: the property given the variable of the same name.
+JS_RUN_SHORTHAND = re.compile(r"[{,]\s*run_id\s*(?=[,}])")
+JS_NAME = re.compile(r"[A-Za-z_$][\w$]*")
 
 
 @dataclass(frozen=True)
@@ -156,6 +176,11 @@ class Fetch:
     # For an artifact: True when a download action was given no path:, so the artifact is in the
     # workspace. False for a path that is not apart or can't be read, and for other downloads.
     default: bool = field(default=False, compare=False)
+    # For an artifact: True when the run it is downloaded from is known to be the triggering one
+    # only because its id was followed there through a variable, an output or an input.
+    followed: bool = field(default=False, compare=False)
+    # The step's own if:, as written. Only for telling a job that moved from one that changed.
+    when: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -406,6 +431,10 @@ class Taint:
     """A value that carries pull request content, and where it came from."""
     source: str
     mutable: bool
+    # The pull request list of a workflow_run event (or an entry of it, or an entry's head) used
+    # whole. It holds each pull request's head and base alike, so a value read from it is pull
+    # request content only when the head is what was read: see _narrowed.
+    whole: bool = False
 
 
 def expressions(text: str) -> list[str]:
@@ -472,7 +501,84 @@ def _combine(taints):
     taints = [t for t in taints if t is not None]
     if not taints:
         return None
-    return Taint(taints[0].source, any(t.mutable for t in taints))
+    named = [t for t in taints if not t.whole]
+    if not named:
+        return Taint(taints[0].source, True, True)
+    # A named reference decides: the list beside it adds nothing that is known to be content.
+    return Taint(named[0].source, any(t.mutable for t in named))
+
+
+# .head, ["head"] or ['head'] read from a parsed pull request list, and the field read from it.
+HEAD_READ = re.compile(r"""(?:\.|\[\s*['"])head\b['"]?\s*\]?(?:\s*(?:\.|\[\s*['"])\s*([A-Za-z_]+))?""")
+BASE_READ = re.compile(r"""(?:\.|\[\s*['"])base\b""")
+
+
+def _narrowed(taint: "Taint | None", text) -> "Taint | None":
+    """taint, or what is left of it once text is known to read one field out of the pull request
+    list: a value read from the list's head (jq '.[0].head.sha', prs[0].head.ref) is pull request
+    content like github.event.workflow_run.head_sha, immutable when only the commit is read.
+    Anything else read from the list stays the list: it may be the base. So does a value whose
+    text names both ends (select(.head.ref == "x") | .base.sha): which one it holds is not read."""
+    if taint is None or not taint.whole or not isinstance(text, str):
+        return taint
+    fields = [match.group(1) for match in HEAD_READ.finditer(text)]
+    if not fields or BASE_READ.search(text):
+        return taint
+    commit = all(name == "sha" for name in fields)
+    return Taint(f"{LIST_SOURCE}: head.sha" if commit else f"{LIST_SOURCE}: head", not commit)
+
+
+LIST_SOURCE = "github.event.workflow_run.pull_requests"
+
+
+def list_read(document) -> str | None:
+    """The pull request list (its source) when an expression anywhere in a workflow or action
+    file uses it whole."""
+    for text in _strings(document):
+        if "pull_requests" in text.casefold():
+            for expression in expressions(text):
+                whole = analyze(expression).whole
+                if whole:
+                    return whole[0]
+    return None
+
+
+def _untraced(source: str, shown: str) -> tuple:
+    """What fetch_of answers for a step that brings in something that is neither a fixed value
+    nor followed from the pull request, where the pull request list is read whole: not a fetch
+    that can be reported, but a reason the analysis is incomplete."""
+    return ("unresolved", f"{source} is read whole in this workflow, and a step brings in something that is "
+            f"neither a fixed value nor a value followed from it ({' '.join(shown.split())[:200]}), so whether "
+            "it is a pull request's head can't be told.", False)
+
+
+# A word that names where a download or a package install fetches from: a URL.
+URL_WORD = re.compile(r"://|^git\+|^github:", re.IGNORECASE)
+
+
+def _unseen_source(line: str, checkout: bool, fetches: bool, known) -> bool:
+    """True when a script line brings in something this analysis can't trace: a git command
+    that checks out or fetches a word that is not a fixed value, or a download or package
+    install from a URL that is not one."""
+    words = _words(without_new_branch_names(line))
+    if checkout and not all(_fixed(word, known) for word in words):
+        return True
+    return fetches and any(URL_WORD.search(word.strip("'\"")) and not _fixed(word, known) for word in words)
+
+
+def _from_list(taint: "Taint") -> bool:
+    """True for a value read from the head of the pull request list (see _narrowed): content
+    1.4.7 did not follow, which must not take the lead of a job's finding from a source it did."""
+    return f"{LIST_SOURCE}: head" in taint.source
+
+
+def _unknown_field(shown: str, taint: "Taint") -> tuple:
+    """What fetch_of answers for a step whose content is selected by a value read from the pull
+    request list without naming its head: not a fetch that can be reported, but a reason the
+    analysis is incomplete."""
+    return ("unresolved", f"A value read from {taint.source} selects what a step brings in "
+            f"({' '.join(shown.split())[:200]}), but whether it is a pull request's head or its base can't be "
+            "told.", False)
 
 
 KNOWN = object()
@@ -495,6 +601,19 @@ class Context:
     # not from a comparison of scoped values, which a step's own env: can make look unchanged.
     exports: dict = field(default_factory=dict)
     forgot: bool = False  # a step ran that may have set variables without this analysis seeing it
+    # What was given the id of the run that triggered a workflow_run workflow: ("env", NAME),
+    # ("steps", id, output), ("needs", job, output) and ("inputs", name), the last three
+    # casefolded. Kept apart from the taints above: the id is not pull request content, and only
+    # the steps that download a run's artifacts look at it.
+    runs: set = field(default_factory=set)
+    # What each $GITHUB_ENV write recorded in exports says about the triggering run's id: True
+    # (the value written carries it), False (a value known to be something else) or None.
+    run_exports: dict = field(default_factory=dict)
+    # The pull request list of a workflow_run event (its source) when the workflow, or local
+    # code it calls, uses it whole somewhere. A value may then be taken from the list in a way
+    # that is not followed (a file, a loop, a script file's output), so a step that brings in
+    # something that is neither fixed nor followed may bring in a commit taken from it.
+    listed: str | None = None
 
     def forget_known(self):
         """After a step that can write $GITHUB_ENV unseen (an action that isn't followed, a
@@ -504,7 +623,19 @@ class Context:
 
     def copy(self):
         return Context(dict(self.env), dict(self.outputs), dict(self.needs), dict(self.inputs), dict(self.mounts),
-                       set(self.known))
+                       set(self.known), runs=set(self.runs), listed=self.listed)
+
+    def run_reference(self, parts: tuple) -> bool:
+        """True when a canonical env, steps, needs or inputs path names a value that was given
+        the triggering run's id."""
+        if len(parts) >= 2 and parts[0] == "env":
+            # Context property names are case-insensitive in expressions.
+            return any(key[0] == "env" and key[1].casefold() == parts[1].casefold() for key in self.runs)
+        if len(parts) >= 4 and parts[0] in ("steps", "needs") and parts[2] == "outputs":
+            return (parts[0], parts[1].casefold(), parts[3].casefold()) in self.runs
+        if len(parts) >= 2 and parts[0] == "inputs":
+            return ("inputs", parts[1].casefold()) in self.runs
+        return False
 
     def set_variable(self, name: str, effect):
         """Apply one assignment: a Taint, KNOWN (a value that clears an earlier taint) or
@@ -543,7 +674,7 @@ def taint_of(value, ctx: Context, shell: bool = False) -> Taint | None:
         # (github.event['pull_request']), fromJSON(toJSON(...)), format() and array elements.
         analysis = analyze(expression)
         if not direct:
-            found += [Taint(source, mutable) for source, mutable in analysis.content]
+            found += [Taint(source, mutable, source in analysis.whole) for source, mutable in analysis.content]
         found += [_context_taint(parts, ctx) for parts in analysis.paths]
     if shell:
         found += [ctx.env.get(m.group(1)) for m in SHELL_VAR.finditer(without_expressions(value))]
@@ -552,7 +683,7 @@ def taint_of(value, ctx: Context, shell: bool = False) -> Taint | None:
         if EVENT_FILE.search(value) and (head := EVENT_FILE_HEAD.search(value)):
             found.append(Taint("the event payload in $GITHUB_EVENT_PATH",
                                (head.group(1) or head.group(2) or "").casefold() in ("ref", "branch")))
-    return _combine(found)
+    return _narrowed(_combine(found), value)
 
 
 def _context_taint(parts: tuple, ctx: Context) -> Taint | None:
@@ -565,6 +696,169 @@ def _context_taint(parts: tuple, ctx: Context) -> Taint | None:
     if len(parts) >= 2 and parts[0] == "inputs":
         return ctx.inputs.get(parts[1])
     return None
+
+
+def run_of(value, ctx: Context, shell: bool = False) -> bool:
+    """Whether a string carries the id of the run that triggered a workflow_run workflow: named
+    in an expression (github.event.workflow_run.id), or read from an environment variable, an
+    output or an input that ctx knows was given it. In a script, what a command substitution
+    prints is not the id it was given (select(.id != $RUN_ID) picks another run)."""
+    if not isinstance(value, str) or (not ctx.runs and "workflow_run" not in value.casefold()):
+        return False
+    if shell:
+        value = _without_substitutions(value)
+    for expression in expressions(value):
+        analysis = analyze(expression)
+        # An expression that can't be parsed is searched for the same references as text.
+        read = analysis.paths if analysis.parsed else _run_references(expression)
+        if any(parts == RUN_ID or ctx.run_reference(parts) for parts in read):
+            return True
+    if shell:
+        return any(("env", m.group(1)) in ctx.runs for m in SHELL_VAR.finditer(without_expressions(value)))
+    return False
+
+
+def _without_substitutions(text: str) -> str:
+    """Shell text with the body of each command substitution ($(...) and backquotes) removed."""
+    spans = sorted(span for command in commands(text) for _, _, substitutions in command for span in substitutions)
+    kept, position = [], 0
+    for start, end in spans:
+        if start >= position:
+            kept.append(text[position:start])
+            position = end
+    return "".join(kept) + text[position:]
+
+
+def _run_references(expression: str) -> list[tuple]:
+    """The run id and the env, steps, needs and inputs values that an expression's text names,
+    as canonical paths."""
+    return ([RUN_ID] if RUN_ID_REF.search(expression) else []) \
+        + [("env", m.group(1)) for m in ENV_REF.finditer(expression)] \
+        + [("steps", m.group(1), "outputs", m.group(2)) for m in STEP_OUTPUT_REF.finditer(expression)] \
+        + [("needs", m.group(1), "outputs", m.group(2)) for m in NEEDS_OUTPUT_REF.finditer(expression)] \
+        + [("inputs", m.group(1)) for m in INPUT_REF.finditer(expression)]
+
+
+def _run_state(value, ctx: Context, shell: bool = False) -> bool | None:
+    """What a value says about the triggering run's id: True when it carries it, False when it
+    is known to be something else (a fixed value, or the id of the run the job itself is part
+    of), None when it can't be read."""
+    if run_of(value, ctx, shell=shell):
+        return True
+    other = CURRENT_RUN.sub("0", value) if isinstance(value, str) else value
+    return False if known_value(other, shell=shell, known=ctx.known if shell else frozenset()) else None
+
+
+def _note_run(target: Context, name: str, value, ctx: Context, shell: bool = False,
+              declared: bool = False) -> bool | None:
+    """Record in target whether the variable name, given value (read in ctx), holds the
+    triggering run's id, and return what the value says about it (see _run_state). A value that
+    carries the id marks the name and a value known to be something else clears it. One that
+    can't be read clears it too when it is declared in an env: mapping, which replaces whatever
+    the name held; assigned in a script, where the assignment may not be reached, it leaves the
+    name as it was, as for a pull request value."""
+    state = _run_state(value, ctx, shell)
+    key = ("env", name)
+    if state:
+        target.runs.add(key)
+    elif declared or state is False:
+        target.runs.discard(key)
+    return state
+
+
+def _run_inputs(options: dict, declared, ctx: Context) -> set:
+    """("inputs", name) for each input of a local action or reusable workflow that is given the
+    triggering run's id: by the caller's with:, or by the declared default of an input the
+    caller did not pass."""
+    found = {("inputs", name.casefold()) for name, value in options.items()
+             if isinstance(name, str) and run_of(value, ctx)}
+    if isinstance(declared, dict):
+        passed = {name.casefold() for name in options if isinstance(name, str)}
+        found |= {("inputs", name.casefold()) for name, spec in declared.items()
+                  if isinstance(name, str) and name.casefold() not in passed and isinstance(spec, dict)
+                  and run_of(spec.get("default"), ctx)}
+    return found
+
+
+def _other_run(options: dict, ctx: Context) -> bool:
+    """True when actions/download-artifact's run-id input is given the triggering run's id
+    through ctx. Without a run-id the action downloads the current run's own artifacts."""
+    return any(isinstance(name, str) and name.strip().casefold() == "run-id" and run_of(value, ctx)
+               for name, value in options.items())
+
+
+def _js_run(script: str, ctx: Context) -> bool:
+    """True when a github-script script passes the triggering run's id as a run_id: written
+    there (run_id: Number(process.env.RUN_ID)), or through a variable the script sets from it
+    (const id = process.env.RUN_ID; ... run_id: id, or the shorthand { run_id }). The id read
+    anywhere else in the script (a log line, a comparison) does not make a download the
+    triggering run's."""
+    if not run_of(script, ctx) and not any(("env", m.group(1)) in ctx.runs for m in JS_ENV.finditer(script)):
+        return False
+    given = [match.group(1).strip() for match in JS_RUN_PROPERTY.finditer(script)]
+    given += ["run_id"] * len(JS_RUN_SHORTHAND.findall(script))
+    return any(_js_carries_run(value, script, ctx) for value in given)
+
+
+def _js_carries_run(value: str, script: str, ctx: Context, depth: int = 0) -> bool:
+    """True when a script value is the triggering run's id: it reads it, or names a variable
+    the script declares from a value that does."""
+    if run_of(value, ctx) or any(("env", m.group(1)) in ctx.runs for m in JS_ENV.finditer(value)):
+        return True
+    if depth >= MAX_SUBSTITUTION_DEPTH:
+        return False
+    for name in set(JS_NAME.findall(without_expressions(value))):
+        for match in re.finditer(r"\b(?:const|let|var)\s+" + re.escape(name) + r"\s*=\s*([^;\n]+)", script):
+            if _js_carries_run(match.group(1), script, ctx, depth + 1):
+                return True
+    return False
+
+
+def _downloads(text: str, depth: int = 0) -> bool:
+    """True when a command in text runs a download tool (curl, wget and the like) for anything
+    but an HTTP DELETE. Each command is judged by itself, without the commands substituted into
+    it: a line that deletes one thing and downloads another downloads."""
+    if not DOWNLOAD.search(text):
+        return False
+    if not HTTP_DELETE.search(text) or depth > MAX_SUBSTITUTION_DEPTH:
+        return True
+    for command in commands(text):
+        inner = [span for _, _, substitutions in command for span in substitutions]
+        own, position = "", command[0][0]
+        for start, end in inner:
+            own, position = own + text[position:start], end
+        own += text[position:command[-1][1]]
+        if (DOWNLOAD.search(own) and not HTTP_DELETE.search(own)) \
+                or any(_downloads(text[start:end], depth + 1) for start, end in inner):
+            return True
+    return False
+
+
+def _downloaded_runs(text: str, depth: int = 0) -> list[str]:
+    """The run named by each `gh run download` in text: the first word after it that is neither
+    an option nor an option's value. A command that names no run adds nothing."""
+    found = []
+    for command in commands(text):
+        words = [text[start:end] for start, end, _ in command]
+        lowered = [word.casefold() for word in words]
+        for index in range(len(words) - 2):
+            if lowered[index:index + 3] != ["gh", "run", "download"]:
+                continue
+            skip = False
+            for word in words[index + 3:]:
+                if skip:
+                    skip = False
+                elif word in GH_DOWNLOAD_VALUE_OPTIONS:
+                    skip = True
+                elif not word.startswith("-"):
+                    found.append(word)
+                    break
+            break
+        if depth < MAX_SUBSTITUTION_DEPTH:
+            for _, _, substitutions in command:
+                for start, end in substitutions:
+                    found += _downloaded_runs(text[start:end], depth + 1)
+    return found
 
 
 # Expressions whose value never comes from the pull request in the privileged triggers.
@@ -632,6 +926,7 @@ def _apply_env(target: Context, env, ctx: Context):
     for name, value in env.items():
         if isinstance(name, str):
             target.set_variable(name, _effect(value, ctx))
+            _note_run(target, name, value, ctx, declared=True)
 
 
 def logical_lines(script: str) -> list[str]:
@@ -655,8 +950,22 @@ def _shown(text: str, taint: Taint) -> str:
     return text if taint.source in text else f"{text} (from {taint.source})"
 
 
-def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | None:
-    """(kind, selector, mutable) when the step brings pull request content in."""
+def condition_text(value) -> str | None:
+    """An if: as two jobs' conditions are compared: its text, without a ${{ }} around all of it."""
+    if value is None:
+        return None
+    text = " ".join(str(value).split())
+    if text.startswith("${{") and text.endswith("}}") and "${{" not in text[3:]:
+        text = text[3:-2].strip()
+    return text
+
+
+def fetch_of(step: dict, ctx: Context | None = None) -> tuple | None:
+    """(kind, selector, mutable) when the step brings pull request content in. A fourth item,
+    True, marks an artifact download known to be from the triggering run only because the run's
+    id was followed there. ("unresolved", reason, False) when what the step brings in is selected
+    by a value read from the pull request list without naming its head: no fetch to report, but
+    a reason the analysis is incomplete."""
     ctx = ctx or Context()
     uses = step.get("uses")
     uses = uses.casefold() if isinstance(uses, str) else ""
@@ -670,31 +979,51 @@ def fetch_of(step: dict, ctx: Context | None = None) -> tuple[str, str, bool] | 
             # analysis can't read (a job or step output, an input), the step says it checks one out.
             if unsafe_checkout(step) and _opaque_ref(ref, ctx):
                 return "checkout", " ".join(ref.split()), False
+            if ctx.listed and (_opaque_ref(ref, ctx) or _opaque_ref(repository, ctx)):
+                return _untraced(ctx.listed, ref if _opaque_ref(ref, ctx) else repository)
             return None
         if ref_taint:
-            return "checkout", _shown(ref, ref_taint), ref_taint.mutable
+            if ref_taint.whole:
+                return _unknown_field(ref, ref_taint)
+            return "checkout", _shown(ref, ref_taint), ref_taint.mutable, _from_list(ref_taint)
+        if repository_taint.whole:
+            return _unknown_field(repository, repository_taint)
         # The head repository at its default branch, or at a branch name: both can move.
-        return "checkout", _shown(ref or repository, repository_taint), True
-    if uses.startswith("dawidd6/action-download-artifact@") or (
-            uses.startswith("actions/download-artifact@")
-            and any("workflow_run" in text for text in _strings(options))):
+        return "checkout", _shown(ref or repository, repository_taint), True, _from_list(repository_taint)
+    if uses.startswith("dawidd6/action-download-artifact@"):
         # Compare by action, not version: a ref bump is not a new download.
         return "artifact", step["uses"].split("@", 1)[0], False
+    if uses.startswith("actions/download-artifact@"):
+        if any("workflow_run" in text for text in _strings(options)):
+            return "artifact", step["uses"].split("@", 1)[0], False
+        if _other_run(options, ctx):
+            return "artifact", step["uses"].split("@", 1)[0], False, True
     if uses.startswith("actions/github-script@") and isinstance(options.get("script"), str):
         script = options["script"]
-        if JS_ARTIFACT_DOWNLOAD.search(script) and "workflow_run" in script:
-            return "artifact", "github.rest.actions.downloadArtifact", False
+        if JS_ARTIFACT_DOWNLOAD.search(script):
+            if "workflow_run" in script:
+                return "artifact", "github.rest.actions.downloadArtifact", False
+            if _js_run(script, ctx):
+                return "artifact", "github.rest.actions.downloadArtifact", False, True
         taint = _js_taint(script, ctx)
+        # The list read whole says nothing by itself: what the script's text names decides, and
+        # when that is nothing, whatever the script fetches is selected by an unknown field. The
+        # list written into the script as an expression is not the script naming a pull request.
+        listed, taint = (taint, None) if taint is not None and taint.whole else (None, taint)
+        named = _without_list(script)
         archive = JS_ARCHIVE_DOWNLOAD.search(script)
-        if archive and (taint or JS_PULL_REQUEST.search(script)):
-            return "script", "github.rest.repos." + archive.group(0).rstrip("( "), _js_mutable(script, taint)
+        if archive and (taint or JS_PULL_REQUEST.search(named)):
+            return ("script", "github.rest.repos." + archive.group(0).rstrip("( "), _js_mutable(script, taint),
+                    bool(taint) and _from_list(taint))
         url = JS_ARCHIVE_URL.search(script)
-        if url and (taint or JS_HEAD.search(script)):
+        if url and (taint or JS_HEAD.search(named)):
             line = script[script.rfind("\n", 0, url.start()) + 1:].split("\n", 1)[0]
-            return "script", " ".join(line.split())[:200], _js_mutable(script, taint)
+            return "script", " ".join(line.split())[:200], _js_mutable(script, taint), bool(taint) and _from_list(taint)
         git = _js_git_fetch(script, ctx)
         if git:
-            return "script", git[0], git[1]
+            return _unknown_field(git[0], listed) if git[2] else ("script", git[0], git[1], git[3])
+        if listed and (archive or url):
+            return _unknown_field(archive.group(0).rstrip("( ") if archive else url.group(0), listed)
     run = step.get("run")
     if isinstance(run, str):
         lines = logical_lines(without_comments(without_data_heredocs(run)))
@@ -729,7 +1058,8 @@ def _js_call(script: str, start: int, end: int) -> str:
 
 def _js_taint(text: str, ctx: Context) -> Taint | None:
     """taint_of for script text, also following process.env.NAME to the step's environment."""
-    return _combine([taint_of(text, ctx)] + [ctx.env.get(m.group(1)) for m in JS_ENV.finditer(text)])
+    return _narrowed(_combine([taint_of(text, ctx)] + [ctx.env.get(m.group(1)) for m in JS_ENV.finditer(text)]),
+                     text)
 
 
 def _js_mutable(script: str, taint: Taint | None) -> bool:
@@ -738,32 +1068,46 @@ def _js_mutable(script: str, taint: Taint | None) -> bool:
         or not (JS_IMMUTABLE.search(script) or (taint and not taint.mutable))
 
 
-def _js_git_fetch(script: str, ctx: Context) -> tuple[str, bool] | None:
-    """(the call, mutable) when a github-script script runs git, directly or through a shell,
-    to fetch or check out pull request content: a pull/ ref or the pull request's commit or
-    branch in the call, or read elsewhere in the same script (a variable this does not follow
-    counts as pull request content). gh pr checkout always does."""
+def _js_git_fetch(script: str, ctx: Context) -> tuple[str, bool, bool, bool] | None:
+    """(the call, mutable, listed, from the list) when a github-script script runs git, directly
+    or through a shell, to fetch or check out pull request content: a pull/ ref or the pull
+    request's commit or branch in the call, or read elsewhere in the same script (a variable
+    this does not follow counts as pull request content). gh pr checkout always does. listed is
+    True when all that ties the call to the pull request is the pull request list read whole,
+    with no head named: what is fetched may then be the base. from the list: what ties it is a
+    value read from the list's head (see _from_list)."""
     for count, match in enumerate(JS_EXEC_CALL.finditer(script)):
         if count == MAX_JS_CALLS:
             break
         call = _js_call(script, match.start(), match.end())
         shown = " ".join(call.split())
         if JS_GH_CHECKOUT.search(call):
-            return shown, True
+            return shown, True, False, False
         git = JS_GIT.search(call, match.end() - match.start())
         if not git or not JS_GIT_FETCH.search(call, git.end()):
             continue
         taint = _js_taint(call, ctx)
-        if taint:
-            return _shown(shown, taint), taint.mutable
+        if taint and not taint.whole:
+            return _shown(shown, taint), taint.mutable, False, _from_list(taint)
         if PULL_REF.search(call) or JS_MUTABLE.search(call):
-            return shown, True
+            return shown, True, False, False
         if JS_IMMUTABLE.search(call):
-            return shown, False
+            return shown, False, False, False
         taint = _js_taint(script, ctx)
-        if taint or JS_HEAD.search(script):
-            return shown, _js_mutable(script, taint)
+        named = taint is not None and not taint.whole
+        if named or JS_HEAD.search(_without_list(script)):
+            return shown, _js_mutable(script, taint if named else None), False, named and _from_list(taint)
+        if taint:
+            return shown, True, True, False
     return None
+
+
+def _without_list(text: str) -> str:
+    """text without the expressions in it that use the pull request list whole."""
+    spans = [(start, end) for start, end in expression_spans(text) if analyze(text[start + 3:end - 2]).whole]
+    for start, end in reversed(spans):
+        text = text[:start] + text[end:]
+    return text
 
 
 def unseen_fetch(step: dict, ctx: Context) -> tuple[str, str] | None:
@@ -942,27 +1286,72 @@ def _js_fixed(text: str, ctx: Context) -> bool:
     return not re.search(r"[A-Za-z_$]", rest)
 
 
+def _reads_list(text: str, ctx: Context) -> str | None:
+    """The pull request list (its source) when script text reads it whole: through a variable
+    that holds it, or in an expression."""
+    for match in SHELL_VAR.finditer(without_expressions(text)):
+        taint = ctx.env.get(match.group(1))
+        if taint is not None and taint.whole:
+            return taint.source
+    for expression in expressions(text):
+        analysis = analyze(expression)
+        if analysis.whole:
+            return analysis.whole[0]
+        for parts in analysis.paths:
+            taint = _context_taint(parts, ctx)
+            if taint is not None and taint.whole:
+                return taint.source
+    return None
+
+
 def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
     """Pull request content a script brings in, following the script's own variables, the
-    remotes it adds and the files it downloads to, line by line."""
+    remotes it adds and the files it downloads to, line by line. See fetch_of for the result."""
     local = ctx.copy()
     remotes, files = {}, {}  # remote name -> Taint; file name -> Taint
     whole = "\n".join(lines)
-    artifact_api = bool(ARTIFACT_API.search(whole)) and ("workflow_run" in whole or "workflow_run" in step_env)
+    # The run whose artifacts are downloaded is the triggering one when the script or the step's
+    # env: names workflow_run, or when the run it asks for (gh run download <run>, or
+    # /actions/runs/<run>/artifacts) is read from a variable, output or input that holds that
+    # run's id: followed, below.
+    named = "workflow_run" in whole or "workflow_run" in step_env
+    artifact_api = bool(ARTIFACT_API.search(whole)) and named
+    followed = False
+    # Where the pull request list is read whole (by this script, or elsewhere in the workflow), a
+    # field may be taken from it in a way that is not followed (a pipe into a loop, a file): a
+    # checkout of something that is not a fixed value may be of a commit taken from the list.
+    listed = _reads_list(whole, ctx) or ctx.listed
+    # Why what a line brings in can't be told, for the first such line. A later line may still
+    # bring in pull request content that can be: that is the answer then.
+    unknown = None
     for line, found in zip(lines, subcommands):
         for name, value in shell_assignments(line):
             effect = (taint_of(line, local, shell=True) or UNRESOLVED) if value is None \
                 else _effect(value, local, shell=True)
             local.set_variable(name, effect)
-        if RUN_DOWNLOAD.search(line) and ("workflow_run" in line or "workflow_run" in step_env):
-            return "artifact", " ".join(line.split()), False
-        if artifact_api and DOWNLOAD.search(line):
-            return "artifact", " ".join(line.split()), False
+            if value is not None:
+                _note_run(local, name, value, local, shell=True)
+            elif run_of(line, local, shell=True):
+                local.runs.add(("env", name))
+        if RUN_DOWNLOAD.search(line):
+            if "workflow_run" in line or "workflow_run" in step_env:
+                return "artifact", " ".join(line.split()), False
+            if any(run_of(word, local, shell=True) for word in _downloaded_runs(line)):
+                return "artifact", " ".join(line.split()), False, True
+        if not artifact_api and any(run_of(match.group(1), local, shell=True)
+                                    for match in RUN_ARTIFACTS.finditer(line)):
+            artifact_api = followed = True
+        if artifact_api and _downloads(line):
+            return ("artifact", " ".join(line.split()), False, True) if followed \
+                else ("artifact", " ".join(line.split()), False)
         names = {name for name, _ in found}
         taint = None
-        if script_checkout(line, found) or ((DOWNLOAD.search(line) or GH_API.search(line)) and ARCHIVE.search(line)):
+        checkout = script_checkout(line, found)
+        archive = bool((DOWNLOAD.search(line) or GH_API.search(line)) and ARCHIVE.search(line))
+        package = bool(PACKAGE_INSTALL.search(line) and CODE_URL.search(line))
+        if checkout or archive:
             taint = taint_of(without_new_branch_names(line), local, shell=True)
-        if taint is None and PACKAGE_INSTALL.search(line) and CODE_URL.search(line):
+        if taint is None and package:
             taint = taint_of(line, local, shell=True)
         if taint is None and names & REMOTE_SUBCOMMANDS:
             words = set(re.split(r"[\s'\"]+", line))
@@ -971,8 +1360,12 @@ def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
         if taint is None and APPLIES_FILE.search(line):
             words = set(re.split(r"[\s'\"<]+", line))
             taint = next((t for file, t in files.items() if file in words), None)
+        if taint is not None and not taint.whole:
+            return "script", _shown(line, taint), taint.mutable, _from_list(taint)
         if taint is not None:
-            return "script", _shown(line, taint), taint.mutable
+            unknown = unknown or _unknown_field(line, taint)
+        elif listed and _unseen_source(line, checkout, archive or package, local.known):
+            unknown = unknown or _untraced(listed, line)
         if "remote" in names and (remote := REMOTE_URL.search(line)):
             # The URL runs to the end of the command: an expression in it may hold spaces.
             url_taint = taint_of(line[remote.start(2):], local, shell=True)
@@ -984,7 +1377,7 @@ def _script_fetch(lines, subcommands, ctx: Context, step_env: str):
         if source is not None:
             for output in OUTPUT_FILE.finditer(line, diff.end() if diff else 0):
                 files[output.group(1).strip("\"'")] = source
-    return None
+    return unknown
 
 
 # Files that are read, not executed or used as build configuration. Not .txt: requirements.txt
@@ -1216,10 +1609,13 @@ def _record_writes(step: dict, ctx: Context, later: Context):
                     later.set_variable(name, effect)
                     later.exports.pop(name, None)  # the last write to a name is the one that counts
                     later.exports[name] = effect
+                    later.run_exports[name] = _note_run(later, name, value, ctx, shell=True)
                     continue
                 taint = taint_of(value, ctx, shell=True)
                 if taint is not None and step_id:
                     ctx.outputs[(step_id.casefold(), name.casefold())] = taint
+                if step_id and run_of(value, ctx, shell=True):
+                    ctx.runs.add(("steps", step_id.casefold(), name.casefold()))
         if run.count("GITHUB_ENV") > read or _runs_more(run):
             # A write in a form that isn't read (tee, a heredoc, a loop), or a program that
             # can write the file itself.
@@ -1233,6 +1629,8 @@ def _record_writes(step: dict, ctx: Context, later: Context):
                 taint = Taint(value.strip(), bool(JS_MUTABLE.search(value)))
             if taint is not None:
                 ctx.outputs[(step_id.casefold(), name.casefold())] = taint
+            if run_of(value, ctx) or JS_RUN_ID.search(value):
+                ctx.runs.add(("steps", step_id.casefold(), name.casefold()))
 
 
 def _text_env(env) -> dict:
@@ -1272,6 +1670,7 @@ class LocalCode:
         self.issues = []    # reasons a local reference could not be followed
         self.touched = set()
         self._env = {}      # the literal env: values the job being walked sees
+        self._listed = None  # the pull request list's source, once a file being walked reads it whole
 
     def text(self, path: str) -> str | None:
         if path in self.snapshot.files:
@@ -1308,13 +1707,30 @@ class LocalCode:
         return loaded
 
     def workflow(self, file: str, document: dict, root=None, inputs=None, depth: int = 0,
-                 seen: frozenset = frozenset()) -> dict:
-        """{job name: (codes, fetches, issues)}, following env, step outputs and job outputs."""
+                 seen: frozenset = frozenset(), runs=None, listed: str | None = None) -> dict:
+        """{job name: (codes, fetches, issues)}, following env, step outputs and job outputs.
+
+        runs: the ("inputs", name) keys of a reusable workflow's inputs that its caller gave the
+        triggering run's id. listed: see Context.listed; found here for the workflow walked
+        first, and handed on to the local code it calls."""
+        if depth or listed:
+            return self._jobs(file, document, root, inputs, depth, seen, runs, listed)
+        own = self._listed = list_read(document)
+        known = len(self.issues)
+        results = self._jobs(file, document, root, inputs, depth, seen, runs, own)
+        if own is None and self._listed is not None:
+            # Local code the workflow calls reads the list: that changes what an untraced
+            # checkout means in every job, also in those walked before it was known.
+            del self.issues[known:]
+            results = self._jobs(file, document, root, inputs, depth, seen, runs, self._listed)
+        return results
+
+    def _jobs(self, file, document, root, inputs, depth, seen, runs, listed) -> dict:
         jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
         jobs_node = _key(root, "jobs")[1]
-        base = Context(inputs=dict(inputs or {}))
+        base = Context(inputs=dict(inputs or {}), runs=set(runs or ()), listed=listed)
         _apply_env(base, document.get("env"), base.copy())
-        job_outputs, results = {}, {}
+        job_outputs, job_runs, results = {}, {}, {}
         outer_env = self._env  # a reusable workflow is walked inside its caller's job
         for name in _ordered_jobs(jobs):
             job = jobs[name]
@@ -1326,6 +1742,8 @@ class LocalCode:
                 if isinstance(needed, str):
                     for output, taint in job_outputs.get(needed.casefold(), {}).items():
                         ctx.needs[(needed.casefold(), output)] = taint
+                    for output in job_runs.get(needed.casefold(), ()):
+                        ctx.runs.add(("needs", needed.casefold(), output))
             _apply_env(ctx, job.get("env"), ctx.copy())
             self._env = {**_text_env(document.get("env")), **_text_env(job.get("env"))}
             known = len(self.issues)
@@ -1333,6 +1751,8 @@ class LocalCode:
             outputs = job.get("outputs") if isinstance(job.get("outputs"), dict) else {}
             job_outputs[name.casefold()] = {output.casefold(): taint for output, value in outputs.items()
                                             if isinstance(output, str) and (taint := taint_of(value, ctx))}
+            job_runs[name.casefold()] = {output.casefold() for output, value in outputs.items()
+                                         if isinstance(output, str) and run_of(value, ctx)}
             results[name] = (codes, fetches, self.issues[known:])
         self._env = outer_env
         return results
@@ -1434,7 +1854,10 @@ class LocalCode:
             step_ctx = ctx.copy()
             _apply_env(step_ctx, step.get("env"), ctx)
             found = fetch_of(step, step_ctx)
-            reason = step_unresolved(step) or (None if found else step_unresolved_in(step, step_ctx))
+            unknown = None
+            if found and found[0] == "unresolved":
+                unknown, found = found[1], None
+            reason = step_unresolved(step) or unknown or (None if found else step_unresolved_in(step, step_ctx))
             if not reason and not found and (unseen := unseen_fetch(step, step_ctx)):
                 # As for a pull request download: one saved apart and never opened is data.
                 if not stays(index, "script", unseen[1]):
@@ -1458,7 +1881,8 @@ class LocalCode:
                 fetches.append(Fetch(found[0], found[1], found[2], file, line, runners[0][0] if runners else None,
                                      runners, unsafe_checkout(step) if found[0] == "checkout" else None,
                                      judged(lands_apart, index, *found[:2]) if found[0] == "artifact" else None,
-                                     found[0] == "artifact" and default_destination(step)))
+                                     found[0] == "artifact" and default_destination(step),
+                                     len(found) > 3 and bool(found[3]), condition_text(step.get("if"))))
             if isinstance(step.get("uses"), str):
                 uses_line = _key(node, "uses")[0]
                 cache = cache_use(step)
@@ -1484,6 +1908,7 @@ class LocalCode:
             # A step's own env: applies to that step only; its $GITHUB_ENV writes reach later steps.
             _record_writes(step, step_ctx, ctx)
             ctx.outputs.update(step_ctx.outputs)
+            ctx.runs.update(key for key in step_ctx.runs if key[0] == "steps")
 
     def _uses(self, owner, value, file, line, codes, fetches, depth, seen, job_level, ctx, later=None, frame=None):
         """later: the context the caller's following steps see, for a composite's $GITHUB_ENV writes.
@@ -1527,11 +1952,14 @@ class LocalCode:
             if loaded is None:
                 return
             document, node = loaded
+            self._listed = self._listed or list_read(document)
             on = document.get("on") if isinstance(document.get("on"), dict) else {}
             call = on.get("workflow_call") if isinstance(on.get("workflow_call"), dict) else {}
             inputs = _with_defaults(inputs, options, call.get("inputs"), ctx)
+            run_inputs = _run_inputs(options, call.get("inputs"), ctx)
             for called_codes, called_fetches, _ in self.workflow(
-                    relative, document, node, inputs, depth + 1, seen | {relative}).values():
+                    relative, document, node, inputs, depth + 1, seen | {relative}, run_inputs,
+                    ctx.listed).values():
                 codes.extend(called_codes)
                 fetches.extend(called_fetches)
             return
@@ -1546,10 +1974,14 @@ class LocalCode:
             if loaded is None:
                 return
             document, node = loaded
+            self._listed = self._listed or list_read(document)
             runs = document.get("runs")
             if isinstance(runs, dict) and str(runs.get("using", "")).casefold() == "composite":
                 inputs = _with_defaults(inputs, options, document.get("inputs"), ctx)
-                inner = Context(env=dict(ctx.env), inputs=inputs, known=set(ctx.known))
+                # The action sees the caller's environment, and the inputs it was given.
+                inner = Context(env=dict(ctx.env), inputs=inputs, known=set(ctx.known),
+                                runs={key for key in ctx.runs if key[0] == "env"}
+                                | _run_inputs(options, document.get("inputs"), ctx), listed=ctx.listed)
                 runs_node = _key(node, "runs")[1]
                 self._steps(candidate, runs.get("steps"), _key(runs_node, "steps")[1],
                             codes, fetches, depth + 1, seen | {candidate}, inner,
@@ -1562,15 +1994,26 @@ class LocalCode:
                         later.set_variable(name, effect)
                         later.exports.pop(name, None)
                         later.exports[name] = effect
+                        # What the write said about the run id, not what inner holds: the calling
+                        # step's own env: is in inner, and ends with the step.
+                        state = inner.run_exports.get(name)
+                        later.run_exports[name] = state
+                        if state:
+                            later.runs.add(("env", name))
+                        elif state is False:
+                            later.runs.discard(("env", name))
                     if inner.forgot:
                         later.forget_known()
                 # The action's declared outputs become the calling step's outputs.
                 step_id = owner.get("id") if isinstance(owner.get("id"), str) else None
                 declared = document.get("outputs") if isinstance(document.get("outputs"), dict) else {}
                 for name, spec in declared.items():
-                    taint = taint_of(spec.get("value") if isinstance(spec, dict) else None, inner)
+                    value = spec.get("value") if isinstance(spec, dict) else None
+                    taint = taint_of(value, inner)
                     if step_id and isinstance(name, str) and taint:
                         ctx.outputs[(step_id.casefold(), name.casefold())] = taint
+                    if step_id and isinstance(name, str) and run_of(value, inner):
+                        ctx.runs.add(("steps", step_id.casefold(), name.casefold()))
                 return True  # followed: its effect on the environment is in inner.exports
             return
         if self.snapshot.read is not None:
