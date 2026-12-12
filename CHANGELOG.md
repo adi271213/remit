@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **The setup guide's installation check works.** Its second pull request added a
+  job asking for `contents: read` and promised one WF001 finding, but a new job's
+  `read` scopes are not reported, so it got none. The fixture now asks for
+  `contents: write`, which gives exactly one.
+- **Documentation and metadata agree.** The README lists WF010's `medium`
+  severity and notes that a new job's `read` scopes are not reported; the
+  release checklist in CONTRIBUTING.md has the steps releases actually take
+  (tag and GitHub release, then the hosted contract on the pin branch); the
+  Action's description matches the package's; the package lists its author
+  and changelog; the issue chooser's help link goes to the README, which
+  covers what it promises.
+
 ## Version 1.4.8 — 2026-12-10
 
 From running Remit 1.4.7 on 121 more open pull requests, found by searching

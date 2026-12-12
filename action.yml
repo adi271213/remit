@@ -1,5 +1,5 @@
 name: 'Remit: workflow privilege review'
-description: 'Flags pull requests that widen what your GitHub Actions workflows can do: token scopes, secrets, OIDC and pwn requests.'
+description: 'See what a pull request changes about what your GitHub Actions workflows are allowed to do.'
 inputs:
   mode:
     description: 'require-complete exits 2 on incomplete/error; advisory reports these outcomes without failing. Findings alone never fail the step.'

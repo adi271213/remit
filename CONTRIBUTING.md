@@ -42,7 +42,7 @@ the PR's base commit.
 - Keep rule IDs stable. Bump `schemaVersion` only for incompatible changes to the
   JSON report.
 - Update [docs/RULES.md](docs/RULES.md) and the `Unreleased` section of the
-  [changelog](CHANGELOG.md).
+  [changelog](CHANGELOG.md) (add it at the top if there is none).
 - If report output changes, regenerate `examples/sample-report.md` and
   `examples/sample-report.json` (a test checks them).
 - For rule changes, run the replay and look at any new findings. Don't change an
@@ -77,23 +77,34 @@ and change the version and hash together. PyYAML is vendored; refresh it with
 
 ## Releases
 
-1. Update the version in `pyproject.toml` and `src/remit/__init__.py`,
-   and move `Unreleased` entries in the changelog under the new version.
-2. Run CI, the offline smoke test, the replay and the hosted contract on the
-   release candidate.
-3. Merge to `main`, then run [`publish.yml`](.github/workflows/publish.yml)
-   from the Actions tab (Run workflow, branch `main`). It refuses other
-   branches, builds with hash-pinned tools, tests the wheel and uploads to PyPI
-   through trusted publishing. Record the CI and contract runs in the
-   changelog entry.
-4. Update the pinned SHA in `README.md`, `examples/github-action-template.yml`
-   and the contract workflow.
+1. On a release branch, set the version in `pyproject.toml`,
+   `src/remit/__init__.py` and `tests/test_offline_runtime.py`, and move the
+   `Unreleased` entries in the changelog under `## Version X — date`. Record
+   the CI run of the changes being released in that entry.
+2. Open the release PR. Run the offline smoke test and the replay, and check
+   that the built wheel installs as the new version, before merging it.
+3. After the merge, run [`publish.yml`](.github/workflows/publish.yml) from the
+   Actions tab (Run workflow, branch `main`). It refuses other branches, builds
+   with hash-pinned tools, tests the wheel and uploads to PyPI through trusted
+   publishing. Check that PyPI lists the new version.
+4. Create the tag and GitHub release on the merge commit:
+   `gh release create vX --target <merge commit SHA> --title "Remit vX"`.
+   Publishing it runs [`release-signing.yml`](.github/workflows/release-signing.yml),
+   which attaches the wheel, the sdist and GitHub's source archives with a
+   Sigstore bundle for each (eight files).
+5. On a pin branch, update the pinned SHA in `README.md` (and its PyPI and
+   `VERSION=` verification examples), `examples/github-action-template.yml` and
+   the contract workflow. Run the *Action outcome contract* workflow on that
+   branch: it tests the published, pinned Action. Record the run in the
+   changelog entry, then merge.
 
 PyPI trusted publishing needs a one-time setup on pypi.org: add a pending
 publisher for project `remit-actions`, owner `adi271213`, repository
 `remit`, workflow `publish.yml`, environment `pypi`.
 
-Tags are never moved or deleted after publication.
+Tags are never moved or deleted after publication; a ruleset blocks updating or
+deleting `v*` tags. One early release doesn't match its tag: `v1` points at the
+1.3 commit, while the files attached to the v1 release are the original build.
 
 ## Feedback
 
