@@ -102,7 +102,7 @@ covers inputs, outputs, code scanning and troubleshooting.
 
 | Rule | Reports |
 |---|---|
-| WF001 | A job's token scope increases (`none` → `read` → `write`), including new `id-token: write` (OIDC) |
+| WF001 | A job's token scope increases (`none` → `read` → `write`), including new `id-token: write` (OIDC). A new job's `read` scopes are not reported |
 | WF002 | A job starts relying on the repository's default token permissions, or replaces them with permissions that may exceed the default |
 | WF003 | A newly added `pull_request_target`, `workflow_run`, `issue_comment`, `issues`, `discussion` or `discussion_comment` trigger, or an existing `pull_request_target`, `workflow_run` or `issue_comment` trigger that runs on more activity types |
 | WF004 | A job newly references a secret, or forwards all secrets (`secrets: inherit`, `toJSON(secrets)`) |
@@ -149,9 +149,10 @@ nothing was found. Known findings are reported alongside incomplete or failed pa
 
 WF010 and WF011 findings carry a `severity`. WF010 is `high` when the pull
 request's author can bring content into the privileged job without anyone's
-approval, and `low` when the job waits for a label, environment approval or
-checked comment command and then uses the approved, immutable commit. WF011 is
-`medium`. A job that brings pull request content in more than once gets one
+approval, `medium` when the job waits for a gate Remit can't verify (such as an
+output of a job it needs), and `low` when the job waits for a label, environment
+approval or checked comment command and then uses the approved, immutable
+commit. WF011 is `medium`. A job that brings pull request content in more than once gets one
 WF010, led by its most severe source. The Markdown summary and `remit audit`
 list high findings first, and SARIF reports them as `error`, `warning` and
 `note`. Severity orders findings; it never hides one. Other rules have no
@@ -312,7 +313,9 @@ has a weekly scheduled audit workflow.
 ## Verify a release
 
 Each release is built twice from the tagged commit, and each copy can be checked
-on its own.
+on its own. The exceptions are older: 1.1 and 1.2 are on PyPI only, 1.4.6 is on
+GitHub only, and version 1 on PyPI is an earlier build than the files attached
+to the v1 release, whose tag now points at the 1.3 commit.
 
 **PyPI.** `publish.yml` uploads through trusted publishing, so every file on
 PyPI carries a provenance attestation from this repository. Check it with

@@ -50,17 +50,19 @@ After the workflow is on your default branch:
    (This repository runs the same check on itself; see
    [`privilege-review.yml`](.github/workflows/privilege-review.yml).)
 2. Open a separate PR that adds this file as
-   `.github/workflows/pilot-read-grant.yml`. Expect `complete / suggested` with
-   one WF001 finding. Close the PR afterwards without merging.
+   `.github/workflows/pilot-write-grant.yml`. Expect `complete / suggested` with
+   one WF001 finding for `contents: write`. Close the PR afterwards without
+   merging. (A `read` scope would not do: a new job's `read` scopes are not
+   reported.)
 
 ```yaml
-name: Pilot read-grant fixture
+name: Pilot write-grant fixture
 on: workflow_dispatch
 permissions: {}
 jobs:
   fixture:
     permissions:
-      contents: read
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - run: echo "Manual pilot fixture"

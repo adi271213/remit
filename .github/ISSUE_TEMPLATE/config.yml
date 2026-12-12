@@ -6,5 +6,5 @@ contact_links:
     url: https://github.com/adi271213/remit/security/advisories/new
     about: Report vulnerabilities privately. Please do not open a public issue for them.
   - name: What Remit flags and how to install it
-    url: https://github.com/adi271213/remit/blob/main/docs/RULES.md
-    about: The rule reference and setup guide, if your question is answered there.
+    url: https://github.com/adi271213/remit/blob/main/README.md
+    about: The rules, the setup steps and links to the full rule reference, if your question is answered there.
